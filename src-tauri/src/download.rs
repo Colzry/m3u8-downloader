@@ -1,4 +1,4 @@
-//! M3U8 分片下载模块，支持AES-128加密流媒体解密
+//! M3U8 分片下载模块，支持AES-128加密流媒体解密与 #EXT-X-MAP (fMP4) 初始化头
 //! - 多线程并发下载
 //! - 断点续传
 //! - 自定请求头
@@ -7,7 +7,7 @@
 
 #![allow(deprecated)]
 use crate::download_monitor::{run_monitor_task, DownloadMetrics};
-use crate::merge::merge_files;
+use crate::merge::{merge_files, MergeItem};
 use aes::Aes128;
 use anyhow::{anyhow, Result};
 use cbc::Decryptor;
@@ -29,7 +29,7 @@ use tokio::{
 };
 
 /// 加密信息结构体
-/// 用于存储解密TS分片所需的密钥信息
+/// 用于存储解密分片/初始化头所需的密钥信息
 #[derive(Clone, Serialize, Deserialize)]
 struct EncryptionInfo {
     key: Vec<u8>,        // AES-128加密密钥（16字节）
@@ -187,6 +187,39 @@ fn parse_ext_x_key(line: &str) -> Result<(String, String, Option<String>)> {
     Ok((method, uri, iv))
 }
 
+/// 解析 M3U8 的 #EXT-X-MAP 标签，提取 URI（支持带引号且内部含逗号的 URI）
+fn parse_ext_x_map_uri(line: &str) -> Result<String> {
+    let content = line.trim_start_matches("#EXT-X-MAP:").trim();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in content.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ',' if !in_quotes => {
+                if let Some((k, v)) = current.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("URI") {
+                        return Ok(v.trim().trim_matches('"').to_string());
+                    }
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if let Some((k, v)) = current.trim().split_once('=') {
+        if k.trim().eq_ignore_ascii_case("URI") {
+            return Ok(v.trim().trim_matches('"').to_string());
+        }
+    }
+
+    Err(anyhow!("无法从 #EXT-X-MAP 中解析 URI: {}", line))
+}
+
 /// 将相对URL解析为绝对URL
 /// - `base`: 当前M3U8文件的完整URL
 /// - `relative`: 可能是绝对URL、Data URI、以 / 开头的根路径、或相对路径
@@ -240,7 +273,7 @@ fn infer_origin_from_m3u8(text: &str) -> Option<String> {
 /// 检测并剥离伪造文件头（如 .pdf / .png 伪装头）
 /// 返回：
 /// - `Some(offset)`：找到有效 MPEG-TS 同步字节 0x47 的起始偏移量
-/// - `None`：未找到有效 TS 结构（说明可能是 HTML/JSON 错误响应或解密密钥错误）
+/// - `None`：未找到有效 TS 结构（说明可能是 HTML/JSON 错误响应、解密密钥错误或 fMP4 分片）
 fn find_ts_sync_offset(data: &[u8]) -> Option<usize> {
     if data.is_empty() {
         return None;
@@ -288,7 +321,7 @@ impl DownloadOptions {
 }
 
 pub enum DownloadResult {
-    Success(String),   // 成功并且是有效 ts 文件
+    Success(String),   // 成功并写入磁盘
     Skipped(String),   // 下载成功，但内容无效或空，未写入磁盘
     Cancelled(String), // 因用户取消而中断下载
 }
@@ -406,18 +439,18 @@ async fn fetch_encryption_key(
     ))
 }
 
-/// 下载单个TS文件（支持加密内容解密与伪装头剥离）
+/// 下载单个媒体分片或初始化头（支持加密内容解密与 TS 伪装头剥离）
 async fn download_file(
     seq_num: u64, // 当前分片的 Media Sequence Number，用于计算默认 IV
+    is_init: bool, // 是否为 #EXT-X-MAP 初始化头文件
     client: &Client,
     url: &str,
     output_path: &str,
     cancelled: &Arc<AtomicBool>,
     encryption: Option<EncryptionInfo>,
-    metrics: Arc<DownloadMetrics>,        // metrics参数
-    headers: &reqwest::header::HeaderMap, // 预处理后的有效请求头
+    metrics: Arc<DownloadMetrics>,
+    headers: &reqwest::header::HeaderMap,
 ) -> Result<DownloadResult> {
-    // 构建带自定义请求头的请求
     let request = client.get(url).headers(headers.clone());
 
     let mut response = request.send().await?;
@@ -445,7 +478,7 @@ async fn download_file(
             content_type
         );
         return Err(anyhow!(
-            "服务器返回了 HTML/XML 内容而非 TS 分片，Content-Type: {}",
+            "服务器返回了 HTML/XML 内容而非媒体分片，Content-Type: {}",
             content_type
         ));
     }
@@ -453,29 +486,23 @@ async fn download_file(
     let mut buffer = Vec::new();
 
     while let Some(chunk) = response.chunk().await? {
-        // 每次下载数据块后立即检查取消
         if cancelled.load(Ordering::Relaxed) {
-            // 主动清理已下载的部分文件
             fs::remove_file(output_path).await.ok();
             return Ok(DownloadResult::Cancelled(url.to_string()));
         }
 
-        // 记录下载数据
         let chunk_len = chunk.len();
         buffer.extend_from_slice(&chunk);
         metrics.record_chunk(chunk_len).await;
     }
 
-    // 判断是否为空
     if buffer.is_empty() {
         log::warn!("[{}] 返回空数据，标记为 Skipped", url);
         return Ok(DownloadResult::Skipped(url.to_string()));
     }
 
-    // AES-128解密处理
-    // 注意：不能在解密前检查首字节是否为 '<' 或 '{'，因为加密密文是随机字节，有概率碰撞
+    // AES-128 解密处理
     let data: Vec<u8> = if let Some(enc) = encryption {
-        // HLS标准：如果IV为空，则使用分片的Media Sequence Number作为大端序16字节IV
         let iv_vec = enc.iv.unwrap_or_else(|| {
             let mut iv = vec![0u8; 16];
             let seq_bytes = seq_num.to_be_bytes();
@@ -494,9 +521,6 @@ async fn download_file(
         let key = GenericArray::from_slice(&enc.key);
         let iv = GenericArray::from_slice(&iv_vec);
 
-        // 兼容两类伪装方案：
-        // 方案 A：服务端直接对标准 TS（或带伪装头的 TS）整体做 AES-128-CBC 加密
-        // 方案 B：服务端先对 TS 做 AES 加密，随后在密文头部拼接了一段非 16 字节对齐的伪装头
         let mut buf = buffer;
         let rem = buf.len() % 16;
         if rem != 0 && buf.len() > 16 {
@@ -519,7 +543,17 @@ async fn download_file(
         buffer
     };
 
-    // 解密后（或明文状态）校验内容并自动剥离伪装文件头（如 %PDF- 或 PNG 头部）
+    // 初始化头文件（fMP4 init segment）不是 MPEG-TS（0x47），直接完整写入
+    if is_init {
+        if data.len() >= 4 && (data[0] == b'<' || data[0] == b'{' || data[0] == b'[') {
+            return Err(anyhow!("初始化头请求返回了 HTML/JSON 错误响应"));
+        }
+        let mut file = fs::File::create(output_path).await?;
+        file.write_all(&data).await?;
+        return Ok(DownloadResult::Success(output_path.to_string()));
+    }
+
+    // 普通分片：校验内容并自动剥离 TS 伪装文件头（如 %PDF- 或 PNG 头部）
     let clean_slice = match find_ts_sync_offset(&data) {
         Some(0) => &data[..],
         Some(offset) => {
@@ -531,14 +565,13 @@ async fn download_file(
             &data[offset..]
         }
         None => {
-            // 未找到 0x47 同步字节，检查是否是明文 HTML / JSON 错误响应
             if data.len() >= 4 {
                 let first_byte = data[0];
                 if first_byte == b'<' {
-                    return Err(anyhow!("服务器返回了 HTML 内容而非 TS 分片"));
+                    return Err(anyhow!("服务器返回了 HTML 内容而非媒体分片"));
                 }
                 if first_byte == b'{' || first_byte == b'[' {
-                    return Err(anyhow!("服务器返回了 JSON 内容而非 TS 分片"));
+                    return Err(anyhow!("服务器返回了 JSON 内容而非媒体分片"));
                 }
             }
             log::warn!(
@@ -549,17 +582,31 @@ async fn download_file(
         }
     };
 
-    // 写入解密并剥离伪造头后的文件
     let mut file = fs::File::create(output_path).await?;
     file.write_all(clean_slice).await?;
     Ok(DownloadResult::Success(output_path.to_string()))
 }
 
-/// 分片信息结构（支持向后兼容的反序列化）
+/// 分片与初始化头元数据（支持向后兼容的反序列化）
 #[derive(Serialize, Deserialize)]
 struct SegmentMetadata {
     #[serde(default)]
     seq_num: Option<u64>,
+    #[serde(default)]
+    is_init: bool,
+    #[serde(default)]
+    init_path: Option<String>,
+    url: String,
+    local_path: String,
+    encryption: Option<EncryptionInfo>,
+}
+
+/// 内部下载任务项
+#[derive(Clone)]
+struct DownloadItem {
+    seq_num: u64,
+    is_init: bool,
+    init_path: Option<String>,
     url: String,
     local_path: String,
     encryption: Option<EncryptionInfo>,
@@ -570,7 +617,6 @@ async fn validate_m3u8_response(
     text: &str,
     content_type: Option<&str>,
 ) -> Result<()> {
-    // 状态码验证
     if !status.is_success() {
         return Err(match status.as_u16() {
             403 => anyhow::anyhow!("403 Forbidden：服务器拒绝访问，可能需要添加请求头"),
@@ -579,7 +625,6 @@ async fn validate_m3u8_response(
         });
     }
 
-    // Content-Type 验证
     if let Some(ct) = content_type {
         let ct_lower = ct.to_lowercase();
         if !(ct_lower.contains("mpegurl")
@@ -589,14 +634,12 @@ async fn validate_m3u8_response(
             || ct_lower.contains("application/octet-stream")
             || ct_lower.contains("binary"))
         {
-            // 若 Content-Type 非标准，但正文确实以 #EXTM3U 开头，也予以放行
             if !text.trim_start().starts_with("#EXTM3U") {
                 return Err(anyhow::anyhow!("Content-Type 不匹配 M3U8 文件：{}", ct));
             }
         }
     }
 
-    // 内容验证
     if !text.trim_start().starts_with("#EXTM3U") {
         return Err(anyhow::anyhow!("M3U8 内容无效：缺少 #EXTM3U 标识"));
     }
@@ -613,7 +656,6 @@ async fn fetch_m3u8_content(
 ) -> Result<(String, String)> {
     let trimmed = url.trim();
 
-    // 1. 支持 Data URI (如 data:application/octet-stream;base64,...)
     if trimmed.starts_with("data:") {
         let bytes = parse_data_uri(trimmed)?;
         let text = String::from_utf8(bytes)
@@ -626,7 +668,6 @@ async fn fetch_m3u8_content(
         return Ok((text, base));
     }
 
-    // 2. 支持直接传入原始 #EXTM3U 文本内容
     if trimmed.starts_with("#EXTM3U") {
         validate_m3u8_response(StatusCode::OK, trimmed, Some("application/x-mpegURL")).await?;
         let base = fallback_base_url
@@ -636,7 +677,6 @@ async fn fetch_m3u8_content(
         return Ok((trimmed.to_string(), base));
     }
 
-    // 3. 标准 HTTP/HTTPS 网络请求
     let request = client.get(trimmed).headers(headers.clone());
     let raw_response = request.send().await?;
     let status = raw_response.status();
@@ -656,14 +696,13 @@ pub async fn download_m3u8(
     id: String,                 // 下载任务唯一标识
     url: &str,                  // M3U8文件URL（或 Data URI）
     name: &str,                 // 输出文件名
-    temp_dir: &str,             // ts文件下载目录
+    temp_dir: &str,             // 临时文件下载目录
     output_dir: &str,           // MP4视频输出目录
     concurrency: usize,         // 并发线程数
     cancelled: Arc<AtomicBool>, // 取消标志
     app_handle: AppHandle,      // Tauri应用句柄
     options: DownloadOptions,   // 下载选项（包含自定义headers、custom_key等）
 ) -> Result<()> {
-    // 创建输出目录
     fs::create_dir_all(temp_dir).await?;
 
     let client = Client::builder()
@@ -673,19 +712,15 @@ pub async fn download_m3u8(
         .build()
         .map_err(|e| anyhow!("创建 HTTP Client 失败: {}", e))?;
 
-    // 提取特殊配置并预处理常规请求头
     let (custom_key, fallback_base_url) = extract_special_options(&options);
     let headers = preprocess_headers(&options.headers);
     let auto_retry = options.auto_retry;
     log::info!("headers: {:#?}", headers);
 
-    // --- 步骤 1: 解析M3U8，收集所有分片信息 ---
-    // 分片元数据文件路径
+    // --- 步骤 1: 解析M3U8，收集初始化头与所有分片信息 ---
     let segments_metadata_path = format!("{}/segments.json", temp_dir);
-    // 元组结构: (seq_num, ts_url, local_path, encryption)
-    let mut all_ts_segments: Vec<(u64, String, String, Option<EncryptionInfo>)> = Vec::new();
+    let mut all_download_items: Vec<DownloadItem> = Vec::new();
 
-    // 尝试从保存的元数据文件中加载分片信息
     if tokio::fs::metadata(&segments_metadata_path).await.is_ok() {
         log::info!("从本地加载分片元数据: {}", segments_metadata_path);
         let metadata_content = tokio::fs::read_to_string(&segments_metadata_path).await?;
@@ -693,15 +728,19 @@ pub async fn download_m3u8(
 
         for (index, segment) in segments_metadata.into_iter().enumerate() {
             let seq_num = segment.seq_num.unwrap_or(index as u64);
-            all_ts_segments.push((seq_num, segment.url, segment.local_path, segment.encryption));
+            all_download_items.push(DownloadItem {
+                seq_num,
+                is_init: segment.is_init,
+                init_path: segment.init_path,
+                url: segment.url,
+                local_path: segment.local_path,
+                encryption: segment.encryption,
+            });
         }
     } else {
-        // 第一次下载，获取并解析M3U8内容
         let (initial_text, initial_base_url) =
             fetch_m3u8_content(&client, url, &headers, fallback_base_url.as_deref()).await?;
 
-        // 检测是否为 Master Playlist（包含 #EXT-X-STREAM-INF）
-        // 如果是，选择最高码率的子流继续解析
         let (response_text, parse_base_url) = if initial_text
             .lines()
             .any(|l| l.trim().starts_with("#EXT-X-STREAM-INF"))
@@ -720,7 +759,7 @@ pub async fn download_m3u8(
                         .find(|p| p.trim().starts_with("BANDWIDTH="))
                         .and_then(|p| p.trim().strip_prefix("BANDWIDTH="))
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(1); // 若未标明带宽，默认给 1 确保能选中
+                        .unwrap_or(1);
                     expect_sub_stream = true;
                 } else if !line.is_empty() && !line.starts_with('#') && expect_sub_stream {
                     if pending_bandwidth >= best_bandwidth {
@@ -745,9 +784,12 @@ pub async fn download_m3u8(
         };
 
         let mut current_encryption: Option<EncryptionInfo> = None;
+        let mut current_init_path: Option<String> = None;
+        let mut init_url_to_local: HashMap<String, String> = HashMap::new();
         let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
         let mut media_sequence: u64 = 0;
         let mut ts_index: usize = 0;
+        let mut init_index: usize = 0;
         let mut expect_segment_url = false;
 
         for line in response_text.lines() {
@@ -756,7 +798,6 @@ pub async fn download_m3u8(
                 continue;
             }
 
-            // 解析起始媒体序列号 #EXT-X-MEDIA-SEQUENCE
             if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
                 if let Ok(seq) = seq_str.trim().parse::<u64>() {
                     media_sequence = seq;
@@ -764,7 +805,6 @@ pub async fn download_m3u8(
                 continue;
             }
 
-            // 解析加密信息 #EXT-X-KEY
             if line.starts_with("#EXT-X-KEY:") {
                 let (method, key_uri, iv_str) = parse_ext_x_key(line)?;
                 if method.to_uppercase() == "AES-128" {
@@ -801,34 +841,65 @@ pub async fn download_m3u8(
                 continue;
             }
 
-            // 标记下一行非注释行为有效媒体分片
+            // 解析 #EXT-X-MAP 初始化分段
+            if line.starts_with("#EXT-X-MAP:") {
+                let map_uri = parse_ext_x_map_uri(line)?;
+                let map_url = resolve_url(&parse_base_url, &map_uri);
+
+                let init_local = if let Some(existing) = init_url_to_local.get(&map_url) {
+                    existing.clone()
+                } else {
+                    let filename = format!("{}/init_{}.m4s", temp_dir, init_index);
+                    init_index += 1;
+                    init_url_to_local.insert(map_url.clone(), filename.clone());
+                    all_download_items.push(DownloadItem {
+                        seq_num: media_sequence,
+                        is_init: true,
+                        init_path: None,
+                        url: map_url,
+                        local_path: filename.clone(),
+                        encryption: current_encryption.clone(),
+                    });
+                    filename
+                };
+
+                current_init_path = Some(init_local);
+                continue;
+            }
+
             if line.starts_with("#EXTINF:") {
                 expect_segment_url = true;
                 continue;
             }
 
-            // 收集分片任务：支持 #EXTINF 引导的任意后缀（如 .pdf/.png/.jpg/无后缀），同时向后兼容直接写 .ts 的列表
             if !line.starts_with('#') {
                 if expect_segment_url || line.contains(".ts") || line.contains(".m4s") {
                     let ts_url = resolve_url(&parse_base_url, line);
-                    // 本地统一存为 part_{index}.ts，供后续 FFmpeg concat 正常合并
                     let filename = format!("{}/part_{}.ts", temp_dir, ts_index);
                     let seq_num = media_sequence + (ts_index as u64);
-                    all_ts_segments.push((seq_num, ts_url, filename, current_encryption.clone()));
+                    all_download_items.push(DownloadItem {
+                        seq_num,
+                        is_init: false,
+                        init_path: current_init_path.clone(),
+                        url: ts_url,
+                        local_path: filename,
+                        encryption: current_encryption.clone(),
+                    });
                     ts_index += 1;
                     expect_segment_url = false;
                 }
             }
         }
 
-        // 保存分片元数据到文件，供后续断点续传使用
-        let segments_metadata: Vec<SegmentMetadata> = all_ts_segments
+        let segments_metadata: Vec<SegmentMetadata> = all_download_items
             .iter()
-            .map(|(seq_num, url, local_path, encryption)| SegmentMetadata {
-                seq_num: Some(*seq_num),
-                url: url.clone(),
-                local_path: local_path.clone(),
-                encryption: encryption.clone(),
+            .map(|item| SegmentMetadata {
+                seq_num: Some(item.seq_num),
+                is_init: item.is_init,
+                init_path: item.init_path.clone(),
+                url: item.url.clone(),
+                local_path: item.local_path.clone(),
+                encryption: item.encryption.clone(),
             })
             .collect();
 
@@ -837,24 +908,26 @@ pub async fn download_m3u8(
         log::info!("已保存分片元数据到: {}", segments_metadata_path);
     }
 
-    if all_ts_segments.is_empty() {
+    let merge_items: Vec<MergeItem> = all_download_items
+        .iter()
+        .filter(|item| !item.is_init)
+        .map(|item| MergeItem {
+            init_path: item.init_path.clone(),
+            segment_path: item.local_path.clone(),
+        })
+        .collect();
+
+    if merge_items.is_empty() {
         log::warn!("M3U8 [{} {}] 中未找到任何有效媒体分片", id, name);
         return Err(anyhow::anyhow!("M3U8中未找到任何有效媒体分片"));
     }
 
     // --- 步骤 2: 断点续传检查 (基于 Manifest 文件) ---
-    let total_chunks = all_ts_segments.len();
+    let total_chunks = all_download_items.len();
     let metrics = Arc::new(DownloadMetrics::new(total_chunks));
-
-    // 从 M3U8 解析列表按顺序构建最终合并的文件路径列表
-    let final_ts_files: Vec<String> = all_ts_segments
-        .iter()
-        .map(|(_, _, path, _)| path.clone())
-        .collect();
-
     let manifest_path = format!("{}/progress.dat", temp_dir);
 
-    // --- 步骤 3: 启动速度监控任务（仅启动一次，贯穿所有重试轮次）---
+    // --- 步骤 3: 启动速度监控任务 ---
     let speed_handle = run_monitor_task(
         id.clone(),
         Arc::clone(&cancelled),
@@ -865,16 +938,13 @@ pub async fn download_m3u8(
 
     // ==========================================
     //  总体下载循环
-    //  自动重试开启时，持续补齐缺失分片直到全部完成或用户取消
     // ==========================================
     let mut round = 0usize;
     let mut is_first_pass = true;
 
     loop {
-        // 存储真正需要下载的任务
         let mut pending_downloads = Vec::new();
 
-        // 加载清单文件，重新评估已完成的分片
         let mut completed_segment_names = HashSet::new();
         if let Ok(file) = tokio::fs::File::open(&manifest_path).await {
             let reader = BufReader::new(file);
@@ -892,16 +962,18 @@ pub async fn download_m3u8(
             round + 1
         );
 
-        for (seq_num, ts_url, filename, encryption) in &all_ts_segments {
-            let relative_name = match Path::new(&filename).file_name().and_then(|s| s.to_str()) {
+        for item in &all_download_items {
+            let relative_name = match Path::new(&item.local_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+            {
                 Some(name) => name.to_string(),
                 None => continue,
             };
 
             if completed_segment_names.contains(&relative_name) {
-                match tokio::fs::metadata(&filename).await {
+                match tokio::fs::metadata(&item.local_path).await {
                     Ok(metadata) if metadata.len() > 0 => {
-                        // 仅首轮更新进度计数器，避免重试轮次重复计数
                         if is_first_pass {
                             let file_size = metadata.len() as usize;
                             metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
@@ -912,29 +984,17 @@ pub async fn download_m3u8(
                         }
                     }
                     _ => {
-                        // 清单有记录但文件丢失/为空 → 重新下载
-                        pending_downloads.push((
-                            *seq_num,
-                            ts_url.clone(),
-                            filename.clone(),
-                            encryption.clone(),
-                        ));
+                        pending_downloads.push(item.clone());
                     }
                 }
             } else {
-                // 清单无记录 → 需要下载
-                pending_downloads.push((
-                    *seq_num,
-                    ts_url.clone(),
-                    filename.clone(),
-                    encryption.clone(),
-                ));
+                pending_downloads.push(item.clone());
             }
         }
         is_first_pass = false;
 
         log::info!(
-            "任务 [{}]: 总分片 {}, 清单已完成 {}, 本轮待下载 {} (第 {} 轮)",
+            "任务 [{}]: 总下载项(含初始化头) {}, 清单已完成 {}, 本轮待下载 {} (第 {} 轮)",
             id,
             total_chunks,
             completed_segment_names.len(),
@@ -942,13 +1002,12 @@ pub async fn download_m3u8(
             round + 1
         );
 
-        // 如果本轮没有待下载分片，说明全部集齐，退出循环
         if pending_downloads.is_empty() {
-            log::info!("任务 [{}] 所有分片均已就绪，准备合并", id);
+            log::info!("任务 [{}] 所有分片及初始化头均已就绪，准备合并", id);
             break;
         }
 
-        // --- 步骤 4: 启动下载任务 (只下载 pending_downloads) ---
+        // --- 步骤 4: 启动下载任务 ---
         let manifest_writer = Arc::new(Mutex::new(
             tokio::fs::File::options()
                 .append(true)
@@ -960,7 +1019,7 @@ pub async fn download_m3u8(
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut handles = Vec::new();
 
-        for (seq_num, ts_url, filename, encryption) in pending_downloads {
+        for item in pending_downloads {
             let client = client.clone();
             let semaphore = Arc::clone(&semaphore);
             let cancelled = Arc::clone(&cancelled);
@@ -971,19 +1030,19 @@ pub async fn download_m3u8(
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await?;
 
-                // 单分片始终按退避策略重试，最多尝试 MAX_SEGMENT_RETRIES 次
                 const MAX_SEGMENT_RETRIES: u32 = 15;
                 for attempt in 1..=MAX_SEGMENT_RETRIES {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok::<(), anyhow::Error>(());
                     }
                     let result = download_file(
-                        seq_num,
+                        item.seq_num,
+                        item.is_init,
                         &client,
-                        &ts_url,
-                        &filename,
+                        &item.url,
+                        &item.local_path,
                         &cancelled,
-                        encryption.clone(),
+                        item.encryption.clone(),
                         metrics.clone(),
                         &headers,
                     )
@@ -991,7 +1050,7 @@ pub async fn download_m3u8(
 
                     match result {
                         Ok(DownloadResult::Success(f)) => {
-                            log::debug!("分片 [{}] 下载成功（尝试次数 {}）", f, attempt);
+                            log::debug!("下载成功 [{}]（尝试次数 {}）", f, attempt);
 
                             if let Some(relative_name) =
                                 Path::new(&f).file_name().and_then(|s| s.to_str())
@@ -1003,7 +1062,6 @@ pub async fn download_m3u8(
                                 writer.flush().await?;
                             }
 
-                            // 将已完成计数器 +1
                             metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
                             return Ok(());
                         }
@@ -1035,7 +1093,7 @@ pub async fn download_m3u8(
                                 let delay = retry_delay(attempt);
                                 log::warn!(
                                     "分片 [{}] 第 {}/{} 次下载失败：{}，{:?} 后重试",
-                                    filename,
+                                    item.local_path,
                                     attempt,
                                     MAX_SEGMENT_RETRIES,
                                     e,
@@ -1045,7 +1103,7 @@ pub async fn download_m3u8(
                             } else {
                                 log::error!(
                                     "分片 [{}] 连续 {} 次下载失败：{}，放弃本轮下载",
-                                    filename,
+                                    item.local_path,
                                     MAX_SEGMENT_RETRIES,
                                     e
                                 );
@@ -1066,7 +1124,6 @@ pub async fn download_m3u8(
             }
         }
 
-        // 从清单文件统计实际完成数（自动去重）
         let completed_count = {
             let mut unique_names = HashSet::new();
             if let Ok(file) = tokio::fs::File::open(&manifest_path).await {
@@ -1082,7 +1139,6 @@ pub async fn download_m3u8(
             unique_names.len()
         };
 
-        // 用户主动取消 → 退出循环
         if cancelled.load(Ordering::Relaxed) {
             log::info!(
                 "任务 [{}] 未完成下载。预期: {}, 已完成: {}. 任务已被取消",
@@ -1093,13 +1149,11 @@ pub async fn download_m3u8(
             break;
         }
 
-        // 所有分片已集齐 → 退出循环
         if completed_count >= total_chunks {
             log::info!("任务 [{}] 所有分片均已就绪，准备合并", id);
             break;
         }
 
-        // 未集齐 → 未开启自动重试时直接失败；开启时持续补齐缺失分片
         if !auto_retry {
             log::error!(
                 "任务 [{}] 未能集齐所有分片且未开启自动重试。预期: {}, 实际: {}. 下载失败",
@@ -1107,7 +1161,6 @@ pub async fn download_m3u8(
                 total_chunks,
                 completed_count
             );
-            // 停止速度监控任务
             cancelled.store(true, Ordering::SeqCst);
             return Err(anyhow!(
                 "有 {} 个分片下载失败，未开启自动重试",
@@ -1127,20 +1180,18 @@ pub async fn download_m3u8(
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
-    // 等待速度监控任务退出
     speed_handle.await?;
 
-    // 最终检查：如果被取消，返回 Ok（由上层处理）
     if cancelled.load(Ordering::Relaxed) {
         log::warn!("任务 [{}] 检测已被取消，结束下载", id);
         return Ok(());
     }
 
-    // --- 步骤 6: 合并 TS 文件为 MP4 ---
+    // --- 步骤 6: 合并为 MP4 ---
     merge_files(
         id.clone(),
         &name,
-        final_ts_files,
+        merge_items,
         &temp_dir,
         &output_dir,
         app_handle.clone(),

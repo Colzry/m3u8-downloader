@@ -1,6 +1,6 @@
 use crate::download::{download_m3u8, DownloadOptions};
 use crate::download_manager::{DownloadManager, DownloadTask};
-use crate::merge::merge_files;
+use crate::merge::{merge_files, MergeItem};
 use anyhow::Result;
 use serde_json::Value;
 use std::fs;
@@ -351,7 +351,7 @@ pub async fn force_merge(
     let temp_dir = format!("{}/temp_{}", output_dir, id);
     let manifest_path = format!("{}/progress.dat", temp_dir);
 
-    // 读取清单文件中的已下载分片列表
+    // 读取清单文件中的已下载条目列表
     let file = tokio::fs::File::open(&manifest_path)
         .await
         .map_err(|e| format!("无法打开清单文件: {}", e))?;
@@ -375,20 +375,47 @@ pub async fn force_merge(
         return Err("没有已下载的分片，无法合并".into());
     }
 
-    // 去重并按 part_N 中的数字 N 排序
+    // 去重并过滤出分片文件（排除 init_*.m4s）
     completed_names.sort();
     completed_names.dedup();
-    completed_names.sort_by_cached_key(|name| {
+    let mut part_names: Vec<String> = completed_names
+        .into_iter()
+        .filter(|n| !n.starts_with("init_"))
+        .collect();
+
+    if part_names.is_empty() {
+        return Err("没有已下载的分片，无法合并".into());
+    }
+
+    // 按 part_N 中的数字 N 排序
+    part_names.sort_by_cached_key(|name| {
         name.strip_prefix("part_")
             .and_then(|s| s.strip_suffix(".ts"))
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(0)
     });
 
-    // 构建完整文件路径
-    let ts_files: Vec<String> = completed_names
+    // 若存在 init_0.m4s，则作为默认初始化头关联到分片
+    let default_init_path = {
+        let candidate = format!("{}/init_0.m4s", temp_dir);
+        if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+            Some(candidate)
+        } else {
+            None
+        }
+    };
+
+    let ts_files: Vec<String> = part_names
+        .into_iter()
+        .map(|n| format!("{}/{}", temp_dir, n))
+        .collect();
+
+    let merge_items: Vec<MergeItem> = ts_files
         .iter()
-        .map(|f| format!("{}/{}", temp_dir, f))
+        .map(|segment_path| MergeItem {
+            init_path: default_init_path.clone(),
+            segment_path: segment_path.clone(),
+        })
         .collect();
 
     log::info!("强制合并 [{}]: 共 {} 个分片可用", id, ts_files.len());
@@ -396,7 +423,7 @@ pub async fn force_merge(
     merge_files(
         id.clone(),
         &name,
-        ts_files,
+        merge_items,
         &temp_dir,
         &output_dir,
         app_handle,
