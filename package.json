@@ -40,6 +40,6 @@
     "less-loader": "^11.0.0",
     "unplugin-auto-import": "^21.0.0",
     "unplugin-vue-components": "^32.1.0",
-    "vite": "^8.2.0"
+    "vite": "^8.4.0"
   }
 }
