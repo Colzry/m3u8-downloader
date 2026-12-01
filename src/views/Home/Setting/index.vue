@@ -252,234 +252,236 @@ const restartApp = async () => {
 </script>
 
 <template>
-    <page-header title="软件设置" />
+    <div class="setting-page">
+        <page-header title="软件设置" />
 
-    <main-wrapper>
-        <div class="base-setting set-wrap">
-            <div class="b-title title">基本设置</div>
-            <div class="set-items-wrap">
-                <div class="set-item">
-                    <div class="set-label">
-                        <div class="select-dir" @click="selectFolder">
-                            选择下载文件夹
+        <main-wrapper>
+            <div class="base-setting set-wrap">
+                <div class="b-title title">基本设置</div>
+                <div class="set-items-wrap">
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div class="select-dir" @click="selectFolder">
+                                选择下载文件夹
+                            </div>
                         </div>
-                    </div>
-                    <div class="set-value">
-                        <n-input
-                            type="text"
-                            size="small"
-                            style="max-width: 350px"
-                            :value="settingStore.downloadPath"
-                            :disabled="true"
-                        />
-                    </div>
-                </div>
-
-                <div class="set-item">
-                    <div class="set-label">
-                        <div>删除已下载同时删除原文件</div>
-                    </div>
-                    <div class="set-value">
-                        <n-switch
-                            size="small"
-                            v-model:value="settingStore.isDeleteDownloadFile"
-                        />
-                    </div>
-                </div>
-
-                <div class="set-item">
-                    <div class="set-label">
-                        <div>下载完成时弹出通知</div>
-                    </div>
-                    <div class="set-value">
-                        <n-switch
-                            size="small"
-                            v-model:value="settingStore.enableNotification"
-                        />
-                    </div>
-                </div>
-
-                <div class="set-item">
-                    <div class="set-label">
-                        <div>关闭主窗口</div>
-                    </div>
-                    <div class="set-value">
-                        <n-radio-group
-                            v-model:value="settingStore.minimizeOnClose"
-                            name="closeTheWindow"
-                        >
-                            <n-space>
-                                <n-radio :value="false">退出程序</n-radio>
-                                <n-radio :value="true">最小化</n-radio>
-                            </n-space>
-                        </n-radio-group>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="download-setting set-wrap">
-            <div class="d-title title">下载设置</div>
-            <div class="set-items-wrap">
-                <div class="set-item">
-                    <div class="set-label">最大同时下载数</div>
-                    <div class="set-value">
-                        <n-input-number
-                            size="small"
-                            style="max-width: 100px"
-                            v-model:value="settingStore.downloadCount"
-                            placeholder="下载数"
-                            :min="1"
-                            :max="settingStore.physicalCores * 2"
-                        />
-                    </div>
-                </div>
-                <div class="set-item">
-                    <div class="set-label">单个下载线程数</div>
-                    <div class="set-value">
-                        <n-input-number
-                            size="small"
-                            style="max-width: 100px"
-                            v-model:value="settingStore.threadCount"
-                            placeholder="线程数"
-                            :min="1"
-                            :max="settingStore.logicalCores * 8"
-                        />
-                    </div>
-                </div>
-                <div class="set-item">
-                    <div class="set-label">
-                        <div>下载失败自动重试</div>
-                    </div>
-                    <div class="set-value">
-                        <n-switch
-                            size="small"
-                            v-model:value="settingStore.autoRetryDownload"
-                        />
-                        <n-tooltip trigger="hover">
-                            <template #trigger>
-                                <n-icon
-                                    size="1.2rem"
-                                    style="cursor: pointer; margin-left: 5px"
-                                >
-                                    <HelpCircleOutline />
-                                </n-icon>
-                            </template>
-                            <span
-                                >开启后，若一轮下载结束仍有分片缺失，会自动重试整轮下载，直到全部分片完成或手动取消；关闭时单分片退避重试结束后即按失败结束。默认关闭。</span
-                            >
-                        </n-tooltip>
-                    </div>
-                </div>
-                <div class="set-item">
-                    <div class="set-label">
-                        <div>深链自动下载</div>
-                    </div>
-                    <div class="set-value">
-                        <n-switch
-                            size="small"
-                            v-model:value="settingStore.deepLinkAutoDownload"
-                        />
-                        <n-tooltip trigger="hover">
-                            <template #trigger>
-                                <n-icon
-                                    size="1.2rem"
-                                    style="cursor: pointer; margin-left: 5px"
-                                >
-                                    <HelpCircleOutline />
-                                </n-icon>
-                            </template>
-                            <span
-                                >关闭时，打开 m3u8dl://
-                                链接会弹出新建下载界面供确认</span
-                            >
-                        </n-tooltip>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="version set-wrap">
-            <div class="o-title title">版本</div>
-            <div class="set-items-wrap">
-                <div class="set-item">
-                    <div class="set-label">当前版本</div>
-                    <div class="set-value">
-                        <div class="version">{{ version }}</div>
-                        <div class="check-update" style="margin-left: 10px">
-                            <n-button
-                                ghost
+                        <div class="set-value">
+                            <n-input
+                                type="text"
                                 size="small"
-                                @click="onCheckUpdateClick"
-                            >
-                                检查更新
-                            </n-button>
+                                style="max-width: 350px"
+                                :value="settingStore.downloadPath"
+                                :disabled="true"
+                            />
                         </div>
-                        <n-tooltip trigger="hover">
-                            <template #trigger>
-                                <n-icon
-                                    size="1.2rem"
-                                    style="cursor: pointer; margin-left: 5px"
-                                >
-                                    <HelpCircleOutline />
-                                </n-icon>
-                            </template>
-                            <span>若更新失败可点击下面发布地址去下载安装</span>
-                        </n-tooltip>
                     </div>
-                </div>
-                <div class="set-item">
-                    <div class="set-label">发布地址</div>
-                    <div
-                        class="set-value url"
-                        @click="
-                            openUrl(
-                                'https://github.com/Colzry/m3u8-downloader/releases',
-                            )
-                        "
-                    >
-                        https://github.com/Colzry/m3u8-downloader/releases
-                    </div>
-                </div>
-            </div>
-        </div>
 
-        <div class="other-setting set-wrap">
-            <div class="o-title title">其他</div>
-            <div class="set-items-wrap">
-                <div class="set-item">
-                    <div class="set-label">
-                        <div class="select-dir" @click="openAppLogDirectory">
-                            打开日志目录
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>删除已下载同时删除原文件</div>
+                        </div>
+                        <div class="set-value">
+                            <n-switch
+                                size="small"
+                                v-model:value="settingStore.isDeleteDownloadFile"
+                            />
                         </div>
                     </div>
-                    <div class="set-value">
-                        <div style="margin-right: 5px; font: 1rem weight">
-                            日志级别
+
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>下载完成时弹出通知</div>
                         </div>
-                        <n-select
-                            size="small"
-                            style="max-width: 100px; margin-left: 5px"
-                            v-model:value="settingStore.logLevel"
-                            :options="LOG_LEVEL_OPTIONS"
-                            placeholder="日志级别"
-                        />
-                        <n-tooltip trigger="hover">
-                            <template #trigger>
-                                <n-icon
-                                    size="1.2rem"
-                                    style="cursor: pointer; margin-left: 5px"
-                                >
-                                    <HelpCircleOutline />
-                                </n-icon>
-                            </template>
-                            <span>该设置需要重启程序后生效</span>
-                        </n-tooltip>
+                        <div class="set-value">
+                            <n-switch
+                                size="small"
+                                v-model:value="settingStore.enableNotification"
+                            />
+                        </div>
+                    </div>
+
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>关闭主窗口</div>
+                        </div>
+                        <div class="set-value">
+                            <n-radio-group
+                                v-model:value="settingStore.minimizeOnClose"
+                                name="closeTheWindow"
+                            >
+                                <n-space>
+                                    <n-radio :value="false">退出程序</n-radio>
+                                    <n-radio :value="true">最小化</n-radio>
+                                </n-space>
+                            </n-radio-group>
+                        </div>
                     </div>
                 </div>
             </div>
-        </div>
-    </main-wrapper>
+
+            <div class="download-setting set-wrap">
+                <div class="d-title title">下载设置</div>
+                <div class="set-items-wrap">
+                    <div class="set-item">
+                        <div class="set-label">最大同时下载数</div>
+                        <div class="set-value">
+                            <n-input-number
+                                size="small"
+                                style="max-width: 100px"
+                                v-model:value="settingStore.downloadCount"
+                                placeholder="下载数"
+                                :min="1"
+                                :max="settingStore.physicalCores * 2"
+                            />
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">单个下载线程数</div>
+                        <div class="set-value">
+                            <n-input-number
+                                size="small"
+                                style="max-width: 100px"
+                                v-model:value="settingStore.threadCount"
+                                placeholder="线程数"
+                                :min="1"
+                                :max="settingStore.logicalCores * 8"
+                            />
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>下载失败自动重试</div>
+                        </div>
+                        <div class="set-value">
+                            <n-switch
+                                size="small"
+                                v-model:value="settingStore.autoRetryDownload"
+                            />
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span
+                                    >开启后，若一轮下载结束仍有分片缺失，会自动重试整轮下载，直到全部分片完成或手动取消；关闭时单分片退避重试结束后即按失败结束。默认关闭。</span
+                                >
+                            </n-tooltip>
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>深链自动下载</div>
+                        </div>
+                        <div class="set-value">
+                            <n-switch
+                                size="small"
+                                v-model:value="settingStore.deepLinkAutoDownload"
+                            />
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span
+                                    >关闭时，打开 m3u8dl://
+                                    链接会弹出新建下载界面供确认</span
+                                >
+                            </n-tooltip>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="version set-wrap">
+                <div class="o-title title">版本</div>
+                <div class="set-items-wrap">
+                    <div class="set-item">
+                        <div class="set-label">当前版本</div>
+                        <div class="set-value">
+                            <div class="version">{{ version }}</div>
+                            <div class="check-update" style="margin-left: 10px">
+                                <n-button
+                                    ghost
+                                    size="small"
+                                    @click="onCheckUpdateClick"
+                                >
+                                    检查更新
+                                </n-button>
+                            </div>
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span>若更新失败可点击下面发布地址去下载安装</span>
+                            </n-tooltip>
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">发布地址</div>
+                        <div
+                            class="set-value url"
+                            @click="
+                                openUrl(
+                                    'https://github.com/Colzry/m3u8-downloader/releases',
+                                )
+                            "
+                        >
+                            https://github.com/Colzry/m3u8-downloader/releases
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="other-setting set-wrap">
+                <div class="o-title title">其他</div>
+                <div class="set-items-wrap">
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div class="select-dir" @click="openAppLogDirectory">
+                                打开日志目录
+                            </div>
+                        </div>
+                        <div class="set-value">
+                            <div style="margin-right: 5px; font: 1rem weight">
+                                日志级别
+                            </div>
+                            <n-select
+                                size="small"
+                                style="max-width: 100px; margin-left: 5px"
+                                v-model:value="settingStore.logLevel"
+                                :options="LOG_LEVEL_OPTIONS"
+                                placeholder="日志级别"
+                            />
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span>该设置需要重启程序后生效</span>
+                            </n-tooltip>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main-wrapper>
+    </div>
 
     <n-modal
         v-model:show="updateModalVisible"
@@ -653,6 +655,26 @@ const restartApp = async () => {
 </template>
 
 <style scoped lang="less">
+.setting-page {
+    height: 100%;
+    overflow-y: auto;
+    scrollbar-width: none; // Firefox
+    -ms-overflow-style: none; // IE / Edge
+
+    &::-webkit-scrollbar {
+        display: none; // Chrome / Safari / Tauri WebView
+    }
+
+    :deep(*) {
+        scrollbar-width: none;
+        -ms-overflow-style: none;
+
+        &::-webkit-scrollbar {
+            display: none;
+        }
+    }
+}
+
 /* 原有样式保持不变 */
 .set-wrap {
     width: 100%;
