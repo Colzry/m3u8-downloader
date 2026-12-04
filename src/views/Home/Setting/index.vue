@@ -44,6 +44,82 @@ const LOG_LEVEL_OPTIONS = [
     { label: "Off", value: "Off" },
 ];
 
+const OUTPUT_FORMAT_OPTIONS = [
+    { label: "MP4（通用推荐）", value: "mp4" },
+    { label: "MKV（多轨/字幕兼容性最佳）", value: "mkv" },
+    { label: "TS（原始流封装）", value: "ts" },
+];
+
+const SPEED_LIMIT_PRESETS = [
+    { label: "不限速", value: 0 },
+    { label: "512 KB/s", value: 512 },
+    { label: "1 MB/s", value: 1024 },
+    { label: "2 MB/s", value: 2048 },
+    { label: "5 MB/s", value: 5120 },
+    { label: "10 MB/s", value: 10240 },
+    { label: "20 MB/s", value: 20480 },
+    { label: "自定义", value: "custom" },
+];
+
+const SPEED_UNIT_OPTIONS = [
+    { label: "KB/s", value: "KB/s" },
+    { label: "MB/s", value: "MB/s" },
+];
+
+const PRESET_VALUES = new Set([0, 512, 1024, 2048, 5120, 10240, 20480]);
+
+const speedPresetValue = computed(() => {
+    if (
+        settingStore.speedLimitMode === "custom" ||
+        !PRESET_VALUES.has(settingStore.speedLimitKb)
+    ) {
+        return "custom";
+    }
+    return settingStore.speedLimitKb;
+});
+
+const customSpeedInput = computed({
+    get() {
+        const kb = Number(settingStore.speedLimitKb) || 0;
+        if (settingStore.speedLimitUnit === "MB/s") {
+            return Number((kb / 1024).toFixed(2));
+        }
+        return kb;
+    },
+    set(val) {
+        const num = Number(val);
+        if (!Number.isFinite(num) || num < 0) {
+            settingStore.speedLimitKb = 0;
+            return;
+        }
+        const factor = settingStore.speedLimitUnit === "MB/s" ? 1024 : 1;
+        settingStore.speedLimitKb = Math.round(num * factor);
+    },
+});
+
+const onSpeedPresetChange = (val) => {
+    if (val === "custom") {
+        settingStore.speedLimitMode = "custom";
+        if (!settingStore.speedLimitKb || settingStore.speedLimitKb <= 0) {
+            settingStore.speedLimitUnit = settingStore.speedLimitUnit || "MB/s";
+            settingStore.speedLimitKb =
+                settingStore.speedLimitUnit === "MB/s" ? 1024 : 512;
+        }
+        return;
+    }
+    settingStore.speedLimitMode = "preset";
+    settingStore.speedLimitKb = Number(val) || 0;
+    if (val > 0) {
+        settingStore.speedLimitUnit =
+            val >= 1024 && val % 1024 === 0 ? "MB/s" : "KB/s";
+    }
+};
+
+const onSpeedUnitChange = (newUnit) => {
+    // 仅切换显示单位与步进，底层 speedLimitKb 保持不变从而自动完成等值换算
+    settingStore.speedLimitUnit = newUnit;
+};
+
 const openAppLogDirectory = async () => {
     try {
         const logDirPath = await appLogDir();
@@ -364,6 +440,82 @@ const restartApp = async () => {
                                 placeholder="线程数"
                                 :min="1"
                                 :max="settingStore.logicalCores * 8"
+                            />
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">最大同时合并数</div>
+                        <div class="set-value">
+                            <n-input-number
+                                size="small"
+                                style="max-width: 100px"
+                                v-model:value="settingStore.mergeCount"
+                                placeholder="合并数"
+                                :min="1"
+                                :max="8"
+                            />
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span>限制同时执行 FFmpeg 合并的任务数量，防止高并发合并打满磁盘 I/O</span>
+                            </n-tooltip>
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">单任务下载限速</div>
+                        <div class="set-value" style="gap: 8px; flex-wrap: wrap">
+                            <n-select
+                                size="small"
+                                style="width: 140px"
+                                :value="speedPresetValue"
+                                :options="SPEED_LIMIT_PRESETS"
+                                @update:value="onSpeedPresetChange"
+                            />
+                            <template v-if="speedPresetValue === 'custom'">
+                                <n-input-number
+                                    size="small"
+                                    style="width: 130px"
+                                    v-model:value="customSpeedInput"
+                                    placeholder="输入限速值"
+                                    :min="0"
+                                    :precision="settingStore.speedLimitUnit === 'MB/s' ? 2 : 0"
+                                    :step="settingStore.speedLimitUnit === 'MB/s' ? 0.5 : 128"
+                                />
+                                <n-select
+                                    size="small"
+                                    style="width: 90px"
+                                    :value="settingStore.speedLimitUnit"
+                                    :options="SPEED_UNIT_OPTIONS"
+                                    @update:value="onSpeedUnitChange"
+                                />
+                            </template>
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 2px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span>设置单任务总带宽上限（支持常用预设或自定义 KB/s、MB/s，0 表示不限速）</span>
+                            </n-tooltip>
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">默认输出格式</div>
+                        <div class="set-value">
+                            <n-select
+                                size="small"
+                                style="max-width: 220px"
+                                v-model:value="settingStore.outputFormat"
+                                :options="OUTPUT_FORMAT_OPTIONS"
                             />
                         </div>
                     </div>
