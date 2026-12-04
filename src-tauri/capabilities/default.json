@@ -29,8 +29,7 @@
         { "path": "$VIDEO/**" },
         { "path": "$APPDATA/**" },
         { "path": "$APPLOG/**" },
-        { "path": "$TEMP/**" },
-        { "path": "**" }
+        { "path": "$TEMP/**" }
       ]
     },
     {
@@ -39,8 +38,7 @@
         { "path": "$APPDATA/**" },
         { "path": "$APPLOCALDATA/**" },
         { "path": "$APPCONFIG/**" },
-        { "path": "$APPLOG/**" },
-        { "path": "**" }
+        { "path": "$APPLOG/**" }
       ]
     },
     {

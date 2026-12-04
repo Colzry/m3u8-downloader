@@ -6,7 +6,6 @@ import { CloudDownload, CloudDone, Cog } from "@vicons/ionicons5";
 import router from "@/router/index.js";
 import { useUIStore } from "@/store/UIStore";
 const UIStore = useUIStore();
-import { exists } from "@tauri-apps/plugin-fs";
 import { useNotification } from "naive-ui";
 import { videoDir } from "@tauri-apps/api/path";
 import { invoke } from "@tauri-apps/api/core";
@@ -26,7 +25,9 @@ onBeforeMount(async () => {
     if (settingStore.downloadPath === "") {
         settingStore.downloadPath = videoPath;
     } else {
-        const isExistsDownloadPath = await exists(settingStore.downloadPath);
+        const isExistsDownloadPath = await invoke("path_exists", {
+            path: settingStore.downloadPath,
+        });
         if (!isExistsDownloadPath) {
             settingStore.downloadPath = videoPath;
             notification.warning({

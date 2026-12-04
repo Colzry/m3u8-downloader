@@ -37,7 +37,9 @@ export const useDownloadedStore = defineStore("Downloaded", {
         },
 
         setPageSize(size) {
-            this.pagination.pageSize = size;
+            const nextSize = Math.max(1, size);
+            if (this.pagination.pageSize === nextSize) return;
+            this.pagination.pageSize = nextSize;
             this.pagination.currentPage = 1;
             this.updatePaginationTotal();
         },
@@ -73,8 +75,12 @@ export const useDownloadedStore = defineStore("Downloaded", {
             const item = this.getItemById(id);
             if (!item) return;
             this.items = this.items.filter((item) => item.id !== id);
-            if (isDeleteDownloadFile) {
-                await invoke("delete_file", { filePath: item.file });
+            if (isDeleteDownloadFile && item.file) {
+                try {
+                    await invoke("delete_file", { filePath: item.file });
+                } catch (e) {
+                    console.warn("删除本地文件失败（可能已被手动删除）:", e);
+                }
             }
             this.selectedItems = this.selectedItems.filter((i) => i !== id);
             this.adjustCurrentPageAfterRemove();
@@ -118,9 +124,10 @@ export const useDownloadedStore = defineStore("Downloaded", {
         // 显示文件在资源管理器中
         async showFileInExplorer(id) {
             const file = this.getItemById(id)?.file;
+            if (!file) return;
             try {
-                await invoke("plugin:opener|reveal_item_in_dir", {
-                    paths: [file],
+                await invoke("reveal_file_in_explorer", {
+                    path: file,
                 });
                 console.log(`文件已在资源管理器中显示: ${file}`);
             } catch (error) {
