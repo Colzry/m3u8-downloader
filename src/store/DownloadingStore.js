@@ -332,10 +332,9 @@ export const useDownloadingStore = defineStore("Downloading", {
       this.liveStats[taskId] = {
         progress: currentItem.progress || 0,
         speed: "0.00 KB/s",
+        etaSeconds: null,
         isLive: false,
         details: null,
-        startedAt: null,
-        initialDownloaded: null,
       };
       this.updateItem(taskId, {
         status: 2,
@@ -361,20 +360,14 @@ export const useDownloadingStore = defineStore("Downloading", {
             if (data.id === taskId) {
               const item = this.getItemById(data.id);
               if (item && item.status === 2) {
-                const prev = this.liveStats[taskId] || {};
-                const downloadedNow = data.details?.downloaded ?? 0;
-                const startedAt = prev.startedAt ?? Date.now();
-                const initialDownloaded =
-                  prev.initialDownloaded ?? downloadedNow;
-
                 this.liveStats[taskId] = {
                   progress: data.progress,
                   speed: data.speed,
+                  speedBytesPerSec: data.speedBytesPerSec ?? 0,
+                  etaSeconds: data.etaSeconds ?? null,
                   isLive: Boolean(data.isLive),
                   message: data.message,
                   details: data.details,
-                  startedAt,
-                  initialDownloaded,
                 };
               }
             }

@@ -88,11 +88,11 @@ pub struct M3u8ProbeResult {
     pub is_live: bool,
 }
 
-/// 令牌桶全局限速器（跨任务并发分片共享同一任务速率上限）
+/// 预支债务式令牌桶全局限速器（O(1) 锁持有、零饥饿、可中断睡眠）
 pub struct BandwidthLimiter {
-    rate_bytes_per_sec: f64,
-    capacity: f64,
-    state: Mutex<(f64, Instant)>,
+    secs_per_byte: f64,
+    max_burst_dur: Duration,
+    next_free: Mutex<Instant>,
 }
 
 impl BandwidthLimiter {
@@ -100,46 +100,80 @@ impl BandwidthLimiter {
         if speed_limit_kb == 0 {
             return None;
         }
-        let rate = (speed_limit_kb as f64) * 1024.0;
-        let capacity = rate.max(64.0 * 1024.0);
+        let rate_bytes_per_sec = (speed_limit_kb as f64) * 1024.0;
+        let max_burst_bytes = (rate_bytes_per_sec * 0.5).max(64.0 * 1024.0);
+        let max_burst_dur = Duration::from_secs_f64(max_burst_bytes / rate_bytes_per_sec);
         Some(Arc::new(Self {
-            rate_bytes_per_sec: rate,
-            capacity,
-            state: Mutex::new((capacity, Instant::now())),
+            secs_per_byte: 1.0 / rate_bytes_per_sec,
+            max_burst_dur,
+            next_free: Mutex::new(Instant::now()),
         }))
     }
 
     pub async fn consume(&self, bytes: usize, cancelled: &AtomicBool) {
-        if bytes == 0 {
+        if bytes == 0 || cancelled.load(Ordering::Relaxed) {
             return;
         }
-        let mut remaining = bytes as f64;
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
+        let cost = Duration::from_secs_f64((bytes as f64) * self.secs_per_byte);
+        let wake_at = {
+            let mut next = self.next_free.lock().await;
+            let now = Instant::now();
+            let earliest = now.checked_sub(self.max_burst_dur).unwrap_or(now);
+            if *next < earliest {
+                *next = earliest;
             }
-            let wait_dur = {
-                let mut guard = self.state.lock().await;
-                let now = Instant::now();
-                let elapsed = now.duration_since(guard.1).as_secs_f64();
-                guard.0 = (guard.0 + elapsed * self.rate_bytes_per_sec).min(self.capacity);
-                guard.1 = now;
-
-                if guard.0 >= remaining {
-                    guard.0 -= remaining;
-                    return;
-                }
-
-                if guard.0 > 0.0 {
-                    remaining -= guard.0;
-                    guard.0 = 0.0;
-                }
-                let need_secs = (remaining / self.rate_bytes_per_sec).min(0.25);
-                Duration::from_secs_f64(need_secs.max(0.005))
-            };
-            tokio::time::sleep(wait_dur).await;
+            let target = *next;
+            *next = target + cost;
+            target
+        };
+        let now = Instant::now();
+        if wake_at > now {
+            sleep_cancellable(wake_at - now, cancelled).await;
         }
     }
+}
+
+/// 可被取消信号即时打断的睡眠（返回 true 表示被取消）
+async fn sleep_cancellable(duration: Duration, cancelled: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !cancelled.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(150));
+        tokio::time::sleep(step).await;
+    }
+    true
+}
+
+/// 分片下载错误分类（避免对确定性失败盲目退避 15 次）
+#[derive(Debug, Clone)]
+enum SegmentFailureKind {
+    Deterministic,                  // 401/403/404/410、HTML/JSON 响应、AES 解密错误（仅少量快速重试）
+    RateLimited(Option<Duration>),  // 429 限流（优先遵守 Retry-After）
+    Transient,                      // 5xx、网络超时、连接中断（完整指数退避）
+}
+
+#[derive(Debug)]
+struct SegmentError {
+    kind: SegmentFailureKind,
+    message: String,
+}
+
+impl std::fmt::Display for SegmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SegmentError {}
+
+fn deterministic_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SegmentError {
+        kind: SegmentFailureKind::Deterministic,
+        message: msg.into(),
+    })
 }
 
 /// 十六进制字符串转字节向量
@@ -412,7 +446,7 @@ fn inspect_segment_prefix(
         if let Ok(text) = std::str::from_utf8(data) {
             let lower = text.trim_start_matches('\u{FEFF}').trim_start().to_ascii_lowercase();
             if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
-                return Err(anyhow!("字幕请求返回了 HTML 错误页"));
+                return Err(deterministic_err("字幕请求返回了 HTML 错误页"));
             }
         }
         return Ok(0);
@@ -420,7 +454,7 @@ fn inspect_segment_prefix(
 
     if is_init {
         if data.len() >= 4 && (data[0] == b'<' || data[0] == b'{' || data[0] == b'[') {
-            return Err(anyhow!("初始化头请求返回了 HTML/JSON 错误响应"));
+            return Err(deterministic_err("初始化头请求返回了 HTML/JSON 错误响应"));
         }
         return Ok(0);
     }
@@ -440,10 +474,10 @@ fn inspect_segment_prefix(
             if data.len() >= 4 {
                 let first_byte = data[0];
                 if first_byte == b'<' {
-                    return Err(anyhow!("服务器返回了 HTML 内容而非媒体分片"));
+                    return Err(deterministic_err("服务器返回了 HTML 内容而非媒体分片"));
                 }
                 if first_byte == b'{' || first_byte == b'[' {
-                    return Err(anyhow!("服务器返回了 JSON 内容而非媒体分片"));
+                    return Err(deterministic_err("服务器返回了 JSON 内容而非媒体分片"));
                 }
             }
             log::debug!(
@@ -591,11 +625,11 @@ fn extract_special_options(options: &DownloadOptions) -> (Option<String>, Option
     (custom_key, base_url)
 }
 
-/// 创建支持 Cookie 保持、连接池及可选代理的 HTTP Client
+/// 创建支持 Cookie 保持、连接池、读空闲超时及可选代理的 HTTP Client
 fn build_http_client(concurrency: usize, proxy: Option<&str>) -> Result<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(concurrency.max(4))
         .cookie_store(true);
 
@@ -721,9 +755,41 @@ fn decrypt_aes128(
     let decryptor = Decryptor::<Aes128>::new(key, iv);
     let decrypted = decryptor
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| anyhow!("AES-128 解密失败: {:?}", e))?;
+        .map_err(|e| deterministic_err(format!("AES-128 解密失败: {:?}", e)))?;
 
     Ok(decrypted.to_vec())
+}
+
+/// 提取 `Retry-After` 响应头等待秒数（夹紧 1..30s）
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let val = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = val.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.clamp(1, 30)))
+}
+
+/// 当服务器忽略 Range 返回 200 OK 时，裁剪出当前 chunk 落在目标窗口内的切片
+#[inline]
+fn slice_for_window<'a>(
+    chunk: &'a [u8],
+    stream_pos: &mut u64,
+    window: Option<(u64, u64)>,
+) -> &'a [u8] {
+    if let Some((start, end)) = window {
+        let chunk_start = *stream_pos;
+        let chunk_end = *stream_pos + chunk.len() as u64;
+        *stream_pos = chunk_end;
+
+        let want_end_excl = end + 1;
+        if chunk_end <= start || chunk_start >= want_end_excl {
+            &[]
+        } else {
+            let s = (start.max(chunk_start) - chunk_start) as usize;
+            let e = (want_end_excl.min(chunk_end) - chunk_start) as usize;
+            &chunk[s..e]
+        }
+    } else {
+        chunk
+    }
 }
 
 /// 下载单个媒体分片、初始化头或字幕片段
@@ -742,10 +808,10 @@ async fn download_file(
     limiter: Option<&BandwidthLimiter>,
 ) -> Result<DownloadResult> {
     if url.starts_with("file://") {
-        let parsed = Url::parse(url).map_err(|e| anyhow!("无效的本地分片 URI: {}", e))?;
+        let parsed = Url::parse(url).map_err(|e| deterministic_err(format!("无效的本地分片 URI: {}", e)))?;
         let file_path = parsed
             .to_file_path()
-            .map_err(|_| anyhow!("无法将 URI 转换为本地路径: {}", url))?;
+            .map_err(|_| deterministic_err(format!("无法将 URI 转换为本地路径: {}", url)))?;
 
         let mut src = fs::File::open(&file_path).await?;
         let buffer = if let Some((start, end)) = byte_range {
@@ -771,7 +837,7 @@ async fn download_file(
         if buffer.is_empty() {
             return Ok(DownloadResult::Skipped(url.to_string()));
         }
-        metrics.record_chunk(buffer.len()).await;
+        metrics.record_chunk(buffer.len());
 
         let data = if let Some(enc) = encryption {
             decrypt_aes128(url, buffer, seq_num, enc)?
@@ -792,11 +858,16 @@ async fn download_file(
     let mut response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
-        return Err(anyhow!(
-            "分片请求失败 [{}], 状态码: {}",
-            url,
-            status.as_u16()
-        ));
+        let code = status.as_u16();
+        let kind = match code {
+            401 | 403 | 404 | 410 => SegmentFailureKind::Deterministic,
+            429 => SegmentFailureKind::RateLimited(parse_retry_after(response.headers())),
+            _ => SegmentFailureKind::Transient,
+        };
+        return Err(anyhow::Error::new(SegmentError {
+            kind,
+            message: format!("分片请求失败 [{}], 状态码: {}", url, code),
+        }));
     }
 
     let content_type = response
@@ -807,10 +878,13 @@ async fn download_file(
         .to_lowercase();
 
     if content_type.starts_with("text/html") || content_type.contains("xml") {
-        return Err(anyhow!(
-            "服务器返回了 HTML/XML 内容而非媒体分片，Content-Type: {}",
-            content_type
-        ));
+        return Err(anyhow::Error::new(SegmentError {
+            kind: SegmentFailureKind::Transient,
+            message: format!(
+                "服务器返回了 HTML/XML 内容而非媒体分片，Content-Type: {}",
+                content_type
+            ),
+        }));
     }
 
     let manual_slice_window = if status == StatusCode::OK {
@@ -842,24 +916,7 @@ async fn download_file(
                 }
             }
 
-            let effective_slice: &[u8] = if let Some((start, end)) = manual_slice_window {
-                let chunk_start = stream_pos;
-                let chunk_end = stream_pos + chunk.len() as u64;
-                stream_pos = chunk_end;
-
-                let want_start = start;
-                let want_end_excl = end + 1;
-
-                if chunk_end <= want_start || chunk_start >= want_end_excl {
-                    &[]
-                } else {
-                    let s = (want_start.max(chunk_start) - chunk_start) as usize;
-                    let e = (want_end_excl.min(chunk_end) - chunk_start) as usize;
-                    &chunk[s..e]
-                }
-            } else {
-                &chunk
-            };
+            let effective_slice = slice_for_window(&chunk, &mut stream_pos, manual_slice_window);
 
             if effective_slice.is_empty() {
                 if let Some((_, end)) = manual_slice_window {
@@ -870,7 +927,7 @@ async fn download_file(
                 continue;
             }
 
-            metrics.record_chunk(effective_slice.len()).await;
+            metrics.record_chunk(effective_slice.len());
 
             if let Some(ref mut file) = out_file {
                 file.write_all(effective_slice).await?;
@@ -939,28 +996,11 @@ async fn download_file(
             }
         }
 
-        let effective_slice: &[u8] = if let Some((start, end)) = manual_slice_window {
-            let chunk_start = stream_pos;
-            let chunk_end = stream_pos + chunk.len() as u64;
-            stream_pos = chunk_end;
-
-            let want_start = start;
-            let want_end_excl = end + 1;
-
-            if chunk_end <= want_start || chunk_start >= want_end_excl {
-                &[]
-            } else {
-                let s = (want_start.max(chunk_start) - chunk_start) as usize;
-                let e = (want_end_excl.min(chunk_end) - chunk_start) as usize;
-                &chunk[s..e]
-            }
-        } else {
-            &chunk
-        };
+        let effective_slice = slice_for_window(&chunk, &mut stream_pos, manual_slice_window);
 
         if !effective_slice.is_empty() {
             buffer.extend_from_slice(effective_slice);
-            metrics.record_chunk(effective_slice.len()).await;
+            metrics.record_chunk(effective_slice.len());
         }
 
         if let Some((_, end)) = manual_slice_window {
@@ -1695,7 +1735,194 @@ async fn save_segments_metadata(path: &str, items: &[DownloadItem]) -> Result<()
     Ok(())
 }
 
-/// 直播流录制主循环（无 `#EXT-X-ENDLIST` 时持续轮询增量分片，支持手动停止并合并）
+/// 读取 `progress.dat` 已完成文件名集合；当存在过多重复行时自动压缩重写
+async fn load_manifest_and_compact(manifest_path: &str) -> Result<HashSet<String>> {
+    let mut unique = HashSet::new();
+    let mut raw_count = 0usize;
+
+    if let Ok(file) = tokio::fs::File::open(manifest_path).await {
+        let reader = BufReader::new(file);
+        let mut lines = reader.lines();
+        while let Some(line) = lines.next_line().await? {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                raw_count += 1;
+                unique.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    if raw_count > unique.len() + 20 {
+        let mut sorted: Vec<&String> = unique.iter().collect();
+        sorted.sort();
+        let mut compacted = String::with_capacity(unique.len() * 16);
+        for name in sorted {
+            compacted.push_str(name);
+            compacted.push('\n');
+        }
+        if let Err(e) = tokio::fs::write(manifest_path, compacted.as_bytes()).await {
+            log::warn!("压缩清单文件失败 ({}): {}", manifest_path, e);
+        } else {
+            log::debug!(
+                "已压缩清单文件 {}: {} 行 -> {} 行",
+                manifest_path,
+                raw_count,
+                unique.len()
+            );
+        }
+    }
+
+    Ok(unique)
+}
+
+/// 直播轨道增量拉取状态（支持视频主轨与独立音频轨共用）
+struct LiveTrackState {
+    source_url: String,
+    prefix: &'static str,
+    track: MergeTrack,
+    current_text: String,
+    seen_keys: HashSet<String>,
+    next_part_idx: usize,
+    next_init_idx: usize,
+    init_cache: HashMap<(String, Option<(u64, u64)>), String>,
+}
+
+impl LiveTrackState {
+    fn from_initial(
+        source_url: String,
+        prefix: &'static str,
+        track: MergeTrack,
+        initial_text: String,
+        initial_items: &[DownloadItem],
+    ) -> Self {
+        let mut seen_keys = HashSet::new();
+        let mut next_part_idx = 0usize;
+        let mut next_init_idx = 0usize;
+        let mut init_cache = HashMap::new();
+
+        for item in initial_items {
+            if item.track != track {
+                continue;
+            }
+            if item.is_init {
+                next_init_idx += 1;
+                init_cache.insert((item.url.clone(), item.byte_range), item.local_path.clone());
+            } else {
+                next_part_idx += 1;
+            }
+            seen_keys.insert(format!("{:?}:{}:{}", item.track, item.seq_num, item.url));
+        }
+
+        Self {
+            source_url,
+            prefix,
+            track,
+            current_text: initial_text,
+            seen_keys,
+            next_part_idx,
+            next_init_idx,
+            init_cache,
+        }
+    }
+
+    async fn poll_delta(
+        &mut self,
+        id: &str,
+        temp_dir: &str,
+        client: &Client,
+        headers: &reqwest::header::HeaderMap,
+        custom_key: Option<&str>,
+        fallback_base_url: Option<&str>,
+        key_cache: &mut HashMap<String, Vec<u8>>,
+        all_items: &mut Vec<DownloadItem>,
+        pending_batch: &mut Vec<DownloadItem>,
+    ) -> bool {
+        let (new_text, new_base) =
+            match fetch_m3u8_content(client, &self.source_url, headers, fallback_base_url).await {
+                Ok(res) => res,
+                Err(e) => {
+                    log::warn!("直播任务 [{}] 刷新播放列表失败，下周期重试: {}", id, e);
+                    return false;
+                }
+            };
+
+        let parsed_window = match parse_media_playlist(
+            client,
+            &new_text,
+            &new_base,
+            headers,
+            custom_key,
+            temp_dir,
+            "live_tmp_",
+            self.track,
+            key_cache,
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(e) => {
+                log::warn!("直播任务 [{}] 解析增量播放列表失败: {}", id, e);
+                return false;
+            }
+        };
+
+        self.current_text = new_text;
+        let has_seq_tag = self.current_text.contains("#EXT-X-MEDIA-SEQUENCE:");
+        let mut batch_init_remapping: HashMap<String, String> = HashMap::new();
+        let mut added = false;
+
+        for mut item in parsed_window {
+            let dedup_key = if has_seq_tag {
+                format!("{:?}:{}", item.track, item.seq_num)
+            } else {
+                item.url.clone()
+            };
+
+            if item.is_init {
+                let cache_k = (item.url.clone(), item.byte_range);
+                if let Some(existing) = self.init_cache.get(&cache_k) {
+                    batch_init_remapping.insert(item.local_path.clone(), existing.clone());
+                    continue;
+                }
+                let old_path = item.local_path.clone();
+                let new_path = format!("{}/{}init_{}.m4s", temp_dir, self.prefix, self.next_init_idx);
+                self.next_init_idx += 1;
+                self.init_cache.insert(cache_k, new_path.clone());
+                batch_init_remapping.insert(old_path, new_path.clone());
+                item.local_path = new_path;
+                all_items.push(item.clone());
+                pending_batch.push(item);
+                added = true;
+                continue;
+            }
+
+            if self.seen_keys.contains(&dedup_key) {
+                continue;
+            }
+            self.seen_keys.insert(dedup_key);
+            if let Some(ref ip) = item.init_path {
+                if let Some(mapped) = batch_init_remapping.get(ip) {
+                    item.init_path = Some(mapped.clone());
+                }
+            }
+            item.local_path = format!("{}/{}part_{}.ts", temp_dir, self.prefix, self.next_part_idx);
+            self.next_part_idx += 1;
+            all_items.push(item.clone());
+            pending_batch.push(item);
+            added = true;
+        }
+
+        added
+    }
+
+    fn has_endlist(&self) -> bool {
+        self.current_text
+            .lines()
+            .any(|l| l.trim().starts_with("#EXT-X-ENDLIST"))
+    }
+}
+
+/// 直播流录制主循环（支持单流及音视频双轨直播、180s 空转自动收尾与手动停止合并）
 #[allow(clippy::too_many_arguments)]
 async fn run_live_recording(
     id: &str,
@@ -1708,6 +1935,7 @@ async fn run_live_recording(
     fallback_base_url: Option<&str>,
     initial_video_text: String,
     video_source_url: String,
+    audio_live_opt: Option<(String, String)>,
     initial_items: Vec<DownloadItem>,
     concurrency: usize,
     cancelled: &Arc<AtomicBool>,
@@ -1718,22 +1946,18 @@ async fn run_live_recording(
     metrics.is_live.store(true, Ordering::SeqCst);
 
     let mut all_items = initial_items;
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut next_part_idx: usize = 0;
-    let mut next_init_idx: usize = 0;
-    let mut init_cache: HashMap<(String, Option<(u64, u64)>), String> = HashMap::new();
+    let video_prefix = if audio_live_opt.is_some() { "v_" } else { "" };
+    let mut video_state = LiveTrackState::from_initial(
+        video_source_url,
+        video_prefix,
+        MergeTrack::Video,
+        initial_video_text,
+        &all_items,
+    );
+    let mut audio_state = audio_live_opt.map(|(a_text, a_url)| {
+        LiveTrackState::from_initial(a_url, "a_", MergeTrack::Audio, a_text, &all_items)
+    });
 
-    for item in &mut all_items {
-        if item.is_init {
-            next_init_idx += 1;
-            init_cache.insert((item.url.clone(), item.byte_range), item.local_path.clone());
-        } else {
-            next_part_idx += 1;
-        }
-        seen_keys.insert(format!("{:?}:{}:{}", item.track, item.seq_num, item.url));
-    }
-
-    // 初始化写入已有元数据
     save_segments_metadata(segments_metadata_path, &all_items).await?;
     metrics.set_total_chunks(all_items.len());
 
@@ -1746,11 +1970,11 @@ async fn run_live_recording(
     ));
     let semaphore = Arc::new(Semaphore::new(concurrency.max(2)));
 
-    let mut current_text = initial_video_text;
-    let mut current_base: String;
     let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
     let mut first_batch = true;
     let mut pending_batch = all_items.clone();
+    let mut last_new_segment_at = Instant::now();
+    const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -1758,7 +1982,7 @@ async fn run_live_recording(
         }
 
         if !first_batch {
-            let target_secs = parse_target_duration(&current_text);
+            let target_secs = parse_target_duration(&video_state.current_text);
             let steps = (target_secs * 5).max(5);
             for _ in 0..steps {
                 if cancelled.load(Ordering::Relaxed) || stop_live.load(Ordering::Relaxed) {
@@ -1771,83 +1995,50 @@ async fn run_live_recording(
                 break;
             }
 
-            match fetch_m3u8_content(client, &video_source_url, headers, fallback_base_url).await {
-                Ok((new_text, new_base)) => {
-                    current_text = new_text;
-                    current_base = new_base;
-                }
-                Err(e) => {
-                    log::warn!("直播任务 [{}] 刷新播放列表失败，下周期重试: {}", id, e);
-                    continue;
-                }
-            }
-
-            let parsed_window = match parse_media_playlist(
-                client,
-                &current_text,
-                &current_base,
-                headers,
-                custom_key,
-                temp_dir,
-                "live_",
-                MergeTrack::Video,
-                &mut key_cache,
-            )
-            .await
-            {
-                Ok(items) => items,
-                Err(e) => {
-                    log::warn!("直播任务 [{}] 解析增量播放列表失败: {}", id, e);
-                    continue;
-                }
+            pending_batch.clear();
+            let v_added = video_state
+                .poll_delta(
+                    id,
+                    temp_dir,
+                    client,
+                    headers,
+                    custom_key,
+                    fallback_base_url,
+                    &mut key_cache,
+                    &mut all_items,
+                    &mut pending_batch,
+                )
+                .await;
+            let a_added = if let Some(ref mut a_state) = audio_state {
+                a_state
+                    .poll_delta(
+                        id,
+                        temp_dir,
+                        client,
+                        headers,
+                        custom_key,
+                        fallback_base_url,
+                        &mut key_cache,
+                        &mut all_items,
+                        &mut pending_batch,
+                    )
+                    .await
+            } else {
+                false
             };
 
-            let has_seq_tag = current_text.contains("#EXT-X-MEDIA-SEQUENCE:");
-            pending_batch.clear();
-            let mut batch_init_remapping: HashMap<String, String> = HashMap::new();
-
-            for mut item in parsed_window {
-                let dedup_key = if has_seq_tag {
-                    format!("{:?}:{}", item.track, item.seq_num)
-                } else {
-                    item.url.clone()
-                };
-
-                if item.is_init {
-                    let cache_k = (item.url.clone(), item.byte_range);
-                    if let Some(existing) = init_cache.get(&cache_k) {
-                        batch_init_remapping.insert(item.local_path.clone(), existing.clone());
-                        continue;
-                    }
-                    let old_path = item.local_path.clone();
-                    let new_path = format!("{}/init_{}.m4s", temp_dir, next_init_idx);
-                    next_init_idx += 1;
-                    init_cache.insert(cache_k, new_path.clone());
-                    batch_init_remapping.insert(old_path, new_path.clone());
-                    item.local_path = new_path;
-                    all_items.push(item.clone());
-                    pending_batch.push(item);
-                    continue;
-                }
-
-                if seen_keys.contains(&dedup_key) {
-                    continue;
-                }
-                seen_keys.insert(dedup_key);
-                if let Some(ref ip) = item.init_path {
-                    if let Some(mapped) = batch_init_remapping.get(ip) {
-                        item.init_path = Some(mapped.clone());
-                    }
-                }
-                item.local_path = format!("{}/part_{}.ts", temp_dir, next_part_idx);
-                next_part_idx += 1;
-                all_items.push(item.clone());
-                pending_batch.push(item);
-            }
-
-            if !pending_batch.is_empty() {
+            if v_added || a_added {
+                last_new_segment_at = Instant::now();
                 save_segments_metadata(segments_metadata_path, &all_items).await?;
                 metrics.set_total_chunks(all_items.len());
+            } else if last_new_segment_at.elapsed() >= LIVE_IDLE_TIMEOUT {
+                log::warn!(
+                    "直播任务 [{}] 连续 {} 秒无新增分片，判定为直播结束并进入合并",
+                    id,
+                    LIVE_IDLE_TIMEOUT.as_secs()
+                );
+                stop_live.store(true, Ordering::SeqCst);
+                break;
             }
         }
         first_batch = false;
@@ -1890,16 +2081,31 @@ async fn run_live_recording(
                                 {
                                     let mut w = manifest_writer.lock().await;
                                     w.write_all(format!("{}\n", rel).as_bytes()).await?;
-                                    w.flush().await?;
                                 }
                                 metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
                             }
                             Ok(DownloadResult::Cancelled(_)) => return Ok(()),
-                            Ok(DownloadResult::Skipped(_)) | Err(_) if attempt < 5 => {
-                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            Err(e) => {
+                                let is_det = e
+                                    .downcast_ref::<SegmentError>()
+                                    .map(|se| matches!(se.kind, SegmentFailureKind::Deterministic))
+                                    .unwrap_or(false);
+                                if is_det || attempt >= 5 {
+                                    return Ok(());
+                                }
+                                if sleep_cancellable(Duration::from_millis(400), &cancelled).await {
+                                    return Ok(());
+                                }
                             }
-                            _ => return Ok(()),
+                            Ok(DownloadResult::Skipped(_)) => {
+                                if attempt >= 5
+                                    || sleep_cancellable(Duration::from_millis(400), &cancelled)
+                                        .await
+                                {
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -1909,12 +2115,10 @@ async fn run_live_recording(
             for h in handles {
                 let _ = h.await;
             }
+            let _ = manifest_writer.lock().await.flush().await;
         }
 
-        if current_text
-            .lines()
-            .any(|l| l.trim().starts_with("#EXT-X-ENDLIST"))
-        {
+        if video_state.has_endlist() {
             log::info!("直播流 [{}] 检测到 #EXT-X-ENDLIST，录制结束准备合并", id);
             break;
         }
@@ -1924,13 +2128,11 @@ async fn run_live_recording(
     }
 
     metrics.is_live.store(false, Ordering::SeqCst);
-    // 直播手动停止时，总分片数以实际已完成数对齐（避免监控因存在个别跳过分片无法收尾）
     if stop_live.load(Ordering::Relaxed) && !cancelled.load(Ordering::Relaxed) {
         let done = metrics.completed_chunks.load(Ordering::Relaxed);
         metrics.set_total_chunks(done);
     }
 
-    // 过滤出实际存在本地磁盘的分片返回给合并阶段
     let mut ready_items = Vec::new();
     for item in all_items {
         if item.is_init {
@@ -1978,7 +2180,7 @@ pub async fn download_m3u8(
     let segments_metadata_path = format!("{}/segments.json", temp_dir);
     let manifest_path = format!("{}/progress.dat", temp_dir);
     let mut all_download_items: Vec<DownloadItem> = Vec::new();
-    let mut live_context: Option<(String, String)> = None;
+    let mut live_context: Option<(String, String, Option<(String, String)>)> = None;
 
     let has_saved_segments = tokio::fs::metadata(&segments_metadata_path).await.is_ok();
 
@@ -2061,11 +2263,11 @@ pub async fn download_m3u8(
         .await?;
         all_download_items.extend(video_items);
 
-        if let Some((audio_text, audio_base_url)) = audio_opt {
+        if let Some((ref audio_text, ref audio_base_url)) = audio_opt {
             let audio_items = parse_media_playlist(
                 &client,
-                &audio_text,
-                &audio_base_url,
+                audio_text,
+                audio_base_url,
                 &headers,
                 custom_key.as_deref(),
                 temp_dir,
@@ -2093,9 +2295,8 @@ pub async fn download_m3u8(
             all_download_items.extend(sub_items);
         }
 
-        // 若单流且无 #EXT-X-ENDLIST 且非静态内联输入且非刷新旧任务，识别为直播录制模式
+        // 无 #EXT-X-ENDLIST 且非静态内联输入且非刷新旧任务时，识别为直播录制模式（支持单流及双轨直播）
         let is_live_stream = !is_static_inline_source(url)
-            && !has_audio
             && !options.refresh_playlist
             && !has_saved_segments
             && !video_text
@@ -2103,7 +2304,8 @@ pub async fn download_m3u8(
                 .any(|l| l.trim().starts_with("#EXT-X-ENDLIST"));
 
         if is_live_stream && video_base_url.starts_with("http") {
-            live_context = Some((video_text, video_base_url));
+            let audio_live = audio_opt.filter(|(_, a_url)| a_url.starts_with("http"));
+            live_context = Some((video_text, video_base_url, audio_live));
         } else {
             save_segments_metadata(&segments_metadata_path, &all_download_items).await?;
             log::info!("已保存分片元数据到: {}", segments_metadata_path);
@@ -2118,10 +2320,43 @@ pub async fn download_m3u8(
         return Err(anyhow::anyhow!("M3U8中未找到任何有效媒体分片"));
     }
 
-    // --- 步骤 2: 监控指标与监控任务 ---
+    // --- 步骤 2: 预扫描本地断点状态并初始化指标（避免监控首帧从 0% 突然跳变） ---
     let total_chunks = all_download_items.len();
     let metrics = Arc::new(DownloadMetrics::new(total_chunks));
+    let mut initial_completed_names = if live_context.is_none() {
+        load_manifest_and_compact(&manifest_path).await?
+    } else {
+        HashSet::new()
+    };
 
+    if live_context.is_none() && !initial_completed_names.is_empty() {
+        let mut valid_resumed_names = HashSet::new();
+        for item in &all_download_items {
+            let relative_name = match Path::new(&item.local_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+            {
+                Some(name) => name,
+                None => continue,
+            };
+            if initial_completed_names.contains(relative_name) {
+                if let Ok(meta) = tokio::fs::metadata(&item.local_path).await {
+                    if meta.len() > 0 {
+                        let file_size = meta.len() as usize;
+                        metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .downloaded_bytes
+                            .fetch_add(file_size, Ordering::Relaxed);
+                        metrics.update_total_bytes(file_size);
+                        valid_resumed_names.insert(relative_name.to_string());
+                    }
+                }
+            }
+        }
+        initial_completed_names = valid_resumed_names;
+    }
+
+    // --- 步骤 3: 启动无锁监控任务 ---
     let speed_handle = run_monitor_task(
         id.clone(),
         Arc::clone(&cancelled),
@@ -2131,7 +2366,7 @@ pub async fn download_m3u8(
     .await;
 
     // 直播流独立录制管线
-    if let Some((init_video_text, live_url)) = live_context {
+    if let Some((init_video_text, live_url, audio_live_opt)) = live_context {
         let recorded_items = run_live_recording(
             &id,
             temp_dir,
@@ -2143,6 +2378,7 @@ pub async fn download_m3u8(
             fallback_base_url.as_deref(),
             init_video_text,
             live_url,
+            audio_live_opt,
             all_download_items,
             concurrency,
             &cancelled,
@@ -2208,18 +2444,13 @@ pub async fn download_m3u8(
     let mut failure_error: Option<anyhow::Error> = None;
 
     loop {
-        let mut pending_downloads = Vec::new();
+        let completed_segment_names = if is_first_pass {
+            std::mem::take(&mut initial_completed_names)
+        } else {
+            load_manifest_and_compact(&manifest_path).await?
+        };
+        is_first_pass = false;
 
-        let mut completed_segment_names = HashSet::new();
-        if let Ok(file) = tokio::fs::File::open(&manifest_path).await {
-            let reader = BufReader::new(file);
-            let mut lines = reader.lines();
-            while let Some(line) = lines.next_line().await? {
-                if !line.trim().is_empty() {
-                    completed_segment_names.insert(line);
-                }
-            }
-        }
         log::info!(
             "任务 [{}]: 从清单文件中加载了 {} 条已完成记录 (第 {} 轮)",
             id,
@@ -2227,36 +2458,29 @@ pub async fn download_m3u8(
             round + 1
         );
 
+        let mut pending_downloads = Vec::new();
         for item in &all_download_items {
             let relative_name = match Path::new(&item.local_path)
                 .file_name()
                 .and_then(|s| s.to_str())
             {
-                Some(name) => name.to_string(),
+                Some(name) => name,
                 None => continue,
             };
 
-            if completed_segment_names.contains(&relative_name) {
-                match tokio::fs::metadata(&item.local_path).await {
-                    Ok(metadata) if metadata.len() > 0 => {
-                        if is_first_pass {
-                            let file_size = metadata.len() as usize;
-                            metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
-                            metrics
-                                .downloaded_bytes
-                                .fetch_add(file_size, Ordering::Relaxed);
-                            metrics.update_total_bytes(file_size);
-                        }
-                    }
-                    _ => {
-                        pending_downloads.push(item.clone());
-                    }
-                }
-            } else {
+            if !completed_segment_names.contains(relative_name) {
                 pending_downloads.push(item.clone());
+            } else if round > 0 {
+                // 后续重试轮次再复核一次磁盘文件完整性
+                let exists_ok = tokio::fs::metadata(&item.local_path)
+                    .await
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+                if !exists_ok {
+                    pending_downloads.push(item.clone());
+                }
             }
         }
-        is_first_pass = false;
 
         log::info!(
             "任务 [{}]: 总下载项(含初始化头/字幕) {}, 清单已完成 {}, 本轮待下载 {} (第 {} 轮)",
@@ -2295,8 +2519,10 @@ pub async fn download_m3u8(
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await?;
 
-                const MAX_SEGMENT_RETRIES: u32 = 15;
-                for attempt in 1..=MAX_SEGMENT_RETRIES {
+                const MAX_TRANSIENT_RETRIES: u32 = 12;
+                const MAX_DETERMINISTIC_RETRIES: u32 = 2;
+
+                for attempt in 1..=MAX_TRANSIENT_RETRIES {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok::<(), anyhow::Error>(());
                     }
@@ -2327,28 +2553,29 @@ pub async fn download_m3u8(
                                 writer
                                     .write_all(format!("{}\n", relative_name).as_bytes())
                                     .await?;
-                                writer.flush().await?;
                             }
 
                             metrics.completed_chunks.fetch_add(1, Ordering::Relaxed);
                             return Ok(());
                         }
                         Ok(DownloadResult::Skipped(f)) => {
-                            if attempt < MAX_SEGMENT_RETRIES {
+                            if attempt < MAX_TRANSIENT_RETRIES {
                                 let delay = retry_delay(attempt);
                                 log::warn!(
                                     "分片 [{}] 返回空数据（第 {}/{} 次尝试），{:?} 后重试",
                                     f,
                                     attempt,
-                                    MAX_SEGMENT_RETRIES,
+                                    MAX_TRANSIENT_RETRIES,
                                     delay
                                 );
-                                tokio::time::sleep(delay).await;
+                                if sleep_cancellable(delay, &cancelled).await {
+                                    return Ok(());
+                                }
                             } else {
                                 log::error!(
                                     "分片 [{}] 连续 {} 次返回空数据，放弃本轮下载",
                                     f,
-                                    MAX_SEGMENT_RETRIES
+                                    MAX_TRANSIENT_RETRIES
                                 );
                             }
                         }
@@ -2357,24 +2584,38 @@ pub async fn download_m3u8(
                             return Ok(());
                         }
                         Err(e) => {
-                            if attempt < MAX_SEGMENT_RETRIES {
-                                let delay = retry_delay(attempt);
+                            let seg_err = e.downcast_ref::<SegmentError>();
+                            let (max_retries, delay) = match seg_err.map(|s| &s.kind) {
+                                Some(SegmentFailureKind::Deterministic) => {
+                                    (MAX_DETERMINISTIC_RETRIES, Duration::from_millis(500))
+                                }
+                                Some(SegmentFailureKind::RateLimited(retry_after)) => (
+                                    MAX_TRANSIENT_RETRIES,
+                                    retry_after.unwrap_or_else(|| retry_delay(attempt + 1)),
+                                ),
+                                _ => (MAX_TRANSIENT_RETRIES, retry_delay(attempt)),
+                            };
+
+                            if attempt < max_retries {
                                 log::warn!(
                                     "分片 [{}] 第 {}/{} 次下载失败：{}，{:?} 后重试",
                                     item.local_path,
                                     attempt,
-                                    MAX_SEGMENT_RETRIES,
+                                    max_retries,
                                     e,
                                     delay
                                 );
-                                tokio::time::sleep(delay).await;
+                                if sleep_cancellable(delay, &cancelled).await {
+                                    return Ok(());
+                                }
                             } else {
                                 log::error!(
                                     "分片 [{}] 连续 {} 次下载失败：{}，放弃本轮下载",
                                     item.local_path,
-                                    MAX_SEGMENT_RETRIES,
+                                    max_retries,
                                     e
                                 );
+                                break;
                             }
                         }
                     }
@@ -2390,21 +2631,9 @@ pub async fn download_m3u8(
                 Err(e) => log::error!("分片下载任务崩溃: {}", e),
             }
         }
+        let _ = manifest_writer.lock().await.flush().await;
 
-        let completed_count = {
-            let mut unique_names = HashSet::new();
-            if let Ok(file) = tokio::fs::File::open(&manifest_path).await {
-                let reader = BufReader::new(file);
-                let mut lines = reader.lines();
-                while let Some(line) = lines.next_line().await? {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        unique_names.insert(trimmed.to_string());
-                    }
-                }
-            }
-            unique_names.len()
-        };
+        let completed_count = load_manifest_and_compact(&manifest_path).await?.len();
 
         if cancelled.load(Ordering::Relaxed) {
             log::info!(
@@ -2443,7 +2672,9 @@ pub async fn download_m3u8(
             total_chunks,
             round + 1
         );
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        if sleep_cancellable(Duration::from_secs(3), &cancelled).await {
+            break;
+        }
     }
 
     speed_handle.await?;
@@ -2661,5 +2892,17 @@ media.mp4
         assert_eq!(items[3].seq_num, 12);
         assert_eq!(items[3].byte_range, Some((3220, 4019)));
         assert_eq!(items[3].discontinuity_group, 1);
+    }
+
+    #[tokio::test]
+    async fn test_sleep_cancellable_and_bandwidth_limiter() {
+        let cancel_flag = AtomicBool::new(true);
+        // 已取消时立即中断返回 true
+        assert!(sleep_cancellable(Duration::from_secs(5), &cancel_flag).await);
+
+        let active_flag = AtomicBool::new(false);
+        let limiter = BandwidthLimiter::new(1024).unwrap(); // 1 MB/s
+        // 小块突发消耗应能迅速完成
+        limiter.consume(1024, &active_flag).await;
     }
 }

@@ -90,30 +90,28 @@ const formatDuration = (secs) => {
 
 const chunkText = computed(() => {
     if (!details.value) return "";
-    const { chunks, total_chunks, downloaded } = details.value;
-    const sizeText = downloaded > 0 ? ` · ${formatBytes(downloaded)}` : "";
+    const { chunks, total_chunks, downloaded, total_bytes } = details.value;
     if (isLiveRecording.value) {
+        const sizeText = downloaded > 0 ? ` · ${formatBytes(downloaded)}` : "";
         return `已录 ${chunks} 片${sizeText}`;
     }
+    const sizeText =
+        total_bytes > 0
+            ? ` · ${formatBytes(downloaded)}/${formatBytes(total_bytes)}`
+            : downloaded > 0
+              ? ` · ${formatBytes(downloaded)}`
+              : "";
     return `${chunks}/${total_chunks}${sizeText}`;
 });
 
 const etaText = computed(() => {
-    if (isLiveRecording.value || !details.value || !liveStat.value?.startedAt) {
-        return "";
+    if (isLiveRecording.value) return "";
+    const secs = liveStat.value?.etaSeconds;
+    if (typeof secs === "number" && secs > 0) {
+        const eta = formatDuration(secs);
+        return eta ? `约 ${eta}` : "";
     }
-    const { chunks, total_chunks, downloaded } = details.value;
-    if (!chunks || !total_chunks || chunks >= total_chunks) return "";
-    const elapsedSec = (Date.now() - liveStat.value.startedAt) / 1000;
-    if (elapsedSec < 2) return "";
-    const deltaBytes = downloaded - (liveStat.value.initialDownloaded ?? 0);
-    if (deltaBytes <= 0) return "";
-    const avgBytesPerChunk = downloaded / chunks;
-    const remainingBytes = Math.max(0, (total_chunks - chunks) * avgBytesPerChunk);
-    const avgSpeed = deltaBytes / elapsedSec;
-    if (avgSpeed <= 0) return "";
-    const eta = formatDuration(remainingBytes / avgSpeed);
-    return eta ? `约 ${eta}` : "";
+    return "";
 });
 
 // 强制合并
