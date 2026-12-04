@@ -1,6 +1,8 @@
-use crate::download::{download_m3u8, probe_m3u8 as probe_m3u8_impl, DownloadOptions, M3u8ProbeResult, SegmentMetadata};
+use crate::download::{
+    download_m3u8, probe_m3u8 as probe_m3u8_impl, DownloadOptions, M3u8ProbeResult, SegmentMetadata,
+};
 use crate::download_manager::{DownloadManager, DownloadTask};
-use crate::merge::{merge_files, MergeItem, MergeTrack};
+use crate::merge::{merge_files, MergeItem, MergeTrack, OutputFormat};
 use anyhow::Result;
 use serde_json::Value;
 use std::fs;
@@ -8,8 +10,8 @@ use std::time::Duration;
 use sysinfo::{System, SystemExt};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_store::StoreExt;
-use tauri_plugin_updater::UpdaterExt;
 use tokio::io::AsyncBufReadExt;
 
 #[tauri::command]
@@ -40,10 +42,19 @@ pub async fn start_download(
     proxy: Option<String>,    // 可选：HTTP/SOCKS5 代理地址
     selected_video_url: Option<String>, // 可选：Master Playlist 中用户选定的视频子流 URL
     selected_audio_url: Option<String>, // 可选：Master Playlist 中用户选定的独立音轨 URL
+    selected_subtitle_url: Option<String>, // 可选：Master Playlist 中用户选定的字幕轨 URL
+    speed_limit_kb: Option<u64>,           // 可选：下载限速（KB/s，0 表示不限速）
+    output_format: Option<String>,         // 可选：输出封装格式（mp4 / mkv / ts）
+    merge_concurrency: Option<usize>,      // 可选：最大同时合并任务数
+    refresh_playlist: Option<bool>,        // 可选：刷新播放列表以更新过期 Token（保留已完成分片）
 ) -> Result<(), String> {
     if manager.task_exists(&id).await {
         log::warn!("任务 [{}] 已在运行中，忽略本次请求", id);
         return Ok(());
+    }
+
+    if let Some(mc) = merge_concurrency {
+        manager.merge_limiter.set_max_concurrent(mc);
     }
 
     let temp_dir = format!("{}/temp_{}", output_dir, id);
@@ -72,6 +83,7 @@ pub async fn start_download(
     // 创建任务并添加到管理器
     let task = DownloadTask::new(temp_dir.clone());
     let cancelled = task.get_cancel_flag();
+    let stop_live = task.get_stop_live_flag();
 
     manager
         .add_task(id.clone(), task)
@@ -89,6 +101,11 @@ pub async fn start_download(
     options.proxy = proxy;
     options.selected_video_url = selected_video_url;
     options.selected_audio_url = selected_audio_url;
+    options.selected_subtitle_url = selected_subtitle_url;
+    options.speed_limit_kb = speed_limit_kb.unwrap_or(0);
+    options.output_format = OutputFormat::from_str_lossy(output_format.as_deref());
+    options.refresh_playlist = refresh_playlist.unwrap_or(false);
+    options.stop_live = stop_live;
 
     // 开始下载 TS 文件到临时目录
     let download_result = download_m3u8(
@@ -132,6 +149,15 @@ pub async fn start_download(
     }
 
     Ok(())
+}
+
+/// 停止直播录制并进入合并阶段
+#[tauri::command]
+pub async fn stop_live_download(
+    id: String,
+    manager: tauri::State<'_, DownloadManager>,
+) -> Result<bool, String> {
+    Ok(manager.stop_live_task(&id).await)
 }
 
 /// 取消下载任务
@@ -197,13 +223,50 @@ pub fn get_cpu_info() -> (usize, usize) {
     (physical_cores, logical_cores)
 }
 
-/// 删除指定文件
+/// 删除指定文件（文件已不存在时幂等返回成功）
 #[tauri::command]
 pub async fn delete_file(file_path: String) -> Result<(), String> {
-    tokio::fs::remove_file(file_path.clone())
-        .await
-        .map_err(|e| format!("删除{}文件失败: {}", file_path, e))?;
-    Ok(())
+    match tokio::fs::remove_file(&file_path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::info!("待删除文件已不存在，跳过: {}", file_path);
+            Ok(())
+        }
+        Err(e) => Err(format!("删除{}文件失败: {}", file_path, e)),
+    }
+}
+
+/// 检查路径是否存在（替代前端全盘 fs:scope 通配符）
+#[tauri::command]
+pub async fn path_exists(path: String) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    tokio::fs::try_exists(&path).await.unwrap_or(false)
+}
+
+/// 安全打开指定目录
+#[tauri::command]
+pub async fn open_folder(path: String, app_handle: AppHandle) -> Result<(), String> {
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Err(format!("目录不存在: {}", path));
+    }
+    app_handle
+        .opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|e| format!("打开目录失败: {}", e))
+}
+
+/// 在系统文件管理器中高亮显示指定文件
+#[tauri::command]
+pub async fn reveal_file_in_explorer(path: String, app_handle: AppHandle) -> Result<(), String> {
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Err(format!("文件已被移动或删除: {}", path));
+    }
+    app_handle
+        .opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|e| format!("无法在资源管理器中显示文件: {}", e))
 }
 
 /// 将设置项保存到 settings.dat
@@ -276,6 +339,7 @@ pub async fn save_store_file(
 
 #[tauri::command]
 pub async fn check_update(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
 
     // 通知前端开始检查更新
@@ -364,8 +428,14 @@ pub async fn force_merge(
     id: String,
     name: String,
     output_dir: String,
+    output_format: Option<String>,
+    merge_concurrency: Option<usize>,
+    manager: tauri::State<'_, DownloadManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    if let Some(mc) = merge_concurrency {
+        manager.merge_limiter.set_max_concurrent(mc);
+    }
     let temp_dir = format!("{}/temp_{}", output_dir, id);
     let manifest_path = format!("{}/progress.dat", temp_dir);
 
@@ -488,6 +558,7 @@ pub async fn force_merge(
 
     log::info!("强制合并 [{}]: 共 {} 个分片可用", id, merge_items.len());
 
+    let format = OutputFormat::from_str_lossy(output_format.as_deref());
     merge_files(
         id.clone(),
         &name,
@@ -495,6 +566,8 @@ pub async fn force_merge(
         &temp_dir,
         &output_dir,
         app_handle,
+        format,
+        None,
     )
     .await
     .map_err(|e| format!("合并失败: {}", e))?;

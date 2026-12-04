@@ -1,18 +1,50 @@
+use crate::download_manager::DownloadManager;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process;
 
-/// 轨道类型（视频主轨 / 独立音频轨）
+/// 轨道类型（视频主轨 / 独立音频轨 / 外挂字幕轨）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MergeTrack {
     #[default]
     Video,
     Audio,
+    Subtitle,
+}
+
+/// 输出封装格式
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Mp4,
+    Mkv,
+    Ts,
+}
+
+impl OutputFormat {
+    pub fn from_str_lossy(value: Option<&str>) -> Self {
+        match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("mkv") => Self::Mkv,
+            Some("ts") => Self::Ts,
+            _ => Self::Mp4,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Ts => "ts",
+        }
+    }
 }
 
 /// 待合并的媒体分片及其可选初始化头文件路径
@@ -92,29 +124,93 @@ fn create_ffmpeg_command(ffmpeg: &str) -> process::Command {
     process::Command::new(ffmpeg)
 }
 
-/// 执行 ffmpeg 命令并在失败时提取 stderr 尾部摘要
-async fn run_ffmpeg(ffmpeg: &str, args: &[String]) -> std::result::Result<(), String> {
-    let mut cmd = create_ffmpeg_command(ffmpeg);
-    cmd.args(args);
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("启动 ffmpeg 失败: {}", e))?;
-
-    if output.status.success() {
-        return Ok(());
+/// 执行 ffmpeg 命令（支持进程 PID 注册、取消强杀与 stderr 提取）
+async fn run_ffmpeg(
+    app_handle: &AppHandle,
+    task_id: &str,
+    ffmpeg: &str,
+    args: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<(), String> {
+    if cancelled.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err("任务已取消".to_string());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let tail: Vec<&str> = stderr
-        .lines()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Err(tail.join("\n"))
+    let mut cmd = create_ffmpeg_command(ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 ffmpeg 失败: {}", e))?;
+
+    let manager = app_handle.try_state::<DownloadManager>();
+    if let (Some(mgr), Some(pid)) = (manager.as_ref(), child.id()) {
+        mgr.register_ffmpeg_pid(task_id, pid).await;
+    }
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let wait_res = loop {
+        if cancelled.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            let _ = child.kill().await;
+            break Err("合并已被取消".to_string());
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    break Ok(());
+                } else {
+                    break Err(format!("exit code: {:?}", status.code()));
+                }
+            }
+            Ok(None) => {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(e) => {
+                break Err(format!("等待 ffmpeg 失败: {}", e));
+            }
+        }
+    };
+
+    if let Some(mgr) = manager.as_ref() {
+        mgr.unregister_ffmpeg_pid(task_id).await;
+    }
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    match wait_res {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            if reason.contains("取消") {
+                return Err(reason);
+            }
+            let tail: Vec<&str> = stderr_text
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let detail = tail.join("\n");
+            if detail.is_empty() {
+                Err(reason)
+            } else {
+                Err(detail)
+            }
+        }
+    }
 }
 
 /// 合并失败统一处理
@@ -181,24 +277,25 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 /// 生成不与已有文件冲突的输出路径（若同名文件已存在，则自动添加 ` (1)`, ` (2)` ... 后缀）
-fn resolve_unique_output_path(output_dir: &str, sanitized_name: &str) -> PathBuf {
+fn resolve_unique_output_path(output_dir: &str, sanitized_name: &str, ext: &str) -> PathBuf {
     let base_dir = std::path::Path::new(output_dir);
-    let candidate = base_dir.join(format!("{}.mp4", sanitized_name));
+    let candidate = base_dir.join(format!("{}.{}", sanitized_name, ext));
     if !candidate.exists() {
         return candidate;
     }
 
     for idx in 1..=9999 {
-        let numbered = base_dir.join(format!("{} ({}).mp4", sanitized_name, idx));
+        let numbered = base_dir.join(format!("{} ({}).{}", sanitized_name, idx, ext));
         if !numbered.exists() {
             return numbered;
         }
     }
 
     base_dir.join(format!(
-        "{}_{}.mp4",
+        "{}_{}.{}",
         sanitized_name,
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
+        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        ext
     ))
 }
 
@@ -260,7 +357,6 @@ async fn prepare_track_input(
         return Ok((concat_file_path, TrackInputKind::TsConcat));
     }
 
-    // 统计不同 init_path 的出现次数；若只有一个 init 头，直接拼装成单个完整 fMP4 文件最省空间
     let mut distinct_inits: Vec<Option<String>> = Vec::new();
     for item in items {
         if !distinct_inits.contains(&item.init_path) {
@@ -288,7 +384,6 @@ async fn prepare_track_input(
         return Ok((combined_path, TrackInputKind::SingleFmp4));
     }
 
-    // 若中途切换了多个 #EXT-X-MAP 初始化头，按连续相同 init_path 分组生成独立片段后用 concat 合并
     let fmp4_parts_dir = format!("{}/{}fmp4_parts", temp_dir, prefix);
     tokio::fs::create_dir_all(&fmp4_parts_dir).await?;
 
@@ -336,13 +431,87 @@ async fn prepare_track_input(
     Ok((concat_file_path, TrackInputKind::Fmp4Concat))
 }
 
-/// 合并单条轨道到指定 MP4（自动处理 `aac_adtstoasc` 兼容与 `#EXT-X-DISCONTINUITY` 分段回退）
+/// 合并所有 WebVTT 字幕分段为单一 `.vtt` 文件
+async fn prepare_subtitle_vtt(
+    temp_dir: &str,
+    subtitle_items: &[&MergeItem],
+) -> Result<Option<String>> {
+    if subtitle_items.is_empty() {
+        return Ok(None);
+    }
+
+    let mut merged = String::from("WEBVTT\n\n");
+    let mut has_any_cue = false;
+
+    for item in subtitle_items {
+        let raw = match tokio::fs::read_to_string(&item.segment_path).await {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let clean = raw.trim_start_matches('\u{FEFF}');
+        let mut in_header = true;
+        for line in clean.lines() {
+            let trimmed = line.trim();
+            if in_header {
+                if trimmed.is_empty() {
+                    in_header = false;
+                    continue;
+                }
+                if trimmed.starts_with("WEBVTT")
+                    || trimmed.starts_with("X-TIMESTAMP-MAP")
+                    || trimmed.starts_with("Kind:")
+                    || trimmed.starts_with("Language:")
+                {
+                    continue;
+                }
+                in_header = false;
+            }
+            merged.push_str(line);
+            merged.push('\n');
+            if trimmed.contains("-->") {
+                has_any_cue = true;
+            }
+        }
+        if !merged.ends_with("\n\n") {
+            merged.push('\n');
+        }
+    }
+
+    if !has_any_cue {
+        return Ok(None);
+    }
+
+    let vtt_path = format!("{}/merged_subtitles.vtt", temp_dir);
+    tokio::fs::write(&vtt_path, merged.as_bytes()).await?;
+    Ok(Some(vtt_path))
+}
+
+/// 根据目标格式追加容器参数
+fn push_format_output_args(args: &mut Vec<String>, format: OutputFormat, include_faststart: bool) {
+    match format {
+        OutputFormat::Mp4 => {
+            if include_faststart {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+        }
+        OutputFormat::Mkv => {}
+        OutputFormat::Ts => {
+            args.extend(["-f".into(), "mpegts".into()]);
+        }
+    }
+}
+
+/// 合并单条轨道到指定输出文件
 async fn merge_single_track(
+    app_handle: &AppHandle,
+    task_id: &str,
     ffmpeg: &str,
     temp_dir: &str,
     prefix: &str,
     items: &[&MergeItem],
     output_file: &str,
+    format: OutputFormat,
+    cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<(), String> {
     let (input_path, kind) = prepare_track_input(temp_dir, prefix, items)
         .await
@@ -362,22 +531,26 @@ async fn merge_single_track(
         if use_bsf {
             args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
         }
+        push_format_output_args(&mut args, format, true);
         args.push(output_file.to_string());
         args
     };
 
-    // fMP4 不需要 aac_adtstoasc；TS 优先尝试带 aac_adtstoasc，失败后自动去掉重试（应对 MP3/AC3/Opus/无音轨）
-    let primary_res = if kind.is_fmp4() {
-        run_ffmpeg(ffmpeg, &build_args(false)).await
+    let prefer_bsf = !kind.is_fmp4() && format != OutputFormat::Ts;
+    let primary_res = if !prefer_bsf {
+        run_ffmpeg(app_handle, task_id, ffmpeg, &build_args(false), cancelled).await
     } else {
-        match run_ffmpeg(ffmpeg, &build_args(true)).await {
+        match run_ffmpeg(app_handle, task_id, ffmpeg, &build_args(true), cancelled).await {
             Ok(()) => Ok(()),
             Err(first_err) => {
+                if first_err.contains("取消") {
+                    return Err(first_err);
+                }
                 log::warn!(
                     "使用 aac_adtstoasc 合并失败，尝试移除该比特流过滤器重试: {}",
                     first_err
                 );
-                run_ffmpeg(ffmpeg, &build_args(false)).await
+                run_ffmpeg(app_handle, task_id, ffmpeg, &build_args(false), cancelled).await
             }
         }
     };
@@ -386,6 +559,9 @@ async fn merge_single_track(
         return Ok(());
     }
     let primary_err = primary_res.unwrap_err();
+    if primary_err.contains("取消") {
+        return Err(primary_err);
+    }
 
     // 若包含 #EXT-X-DISCONTINUITY 多分组且直接 copy 失败，按分组逐段规范化后再拼接
     let mut disc_groups: Vec<(usize, Vec<&MergeItem>)> = Vec::new();
@@ -443,7 +619,7 @@ async fn merge_single_track(
             part_mp4.clone(),
         ]);
 
-        run_ffmpeg(ffmpeg, &args).await?;
+        run_ffmpeg(app_handle, task_id, ffmpeg, &args, cancelled).await?;
 
         let escaped = part_mp4.replace('\\', r"\\").replace('\'', r"\'");
         disc_concat
@@ -455,7 +631,7 @@ async fn merge_single_track(
     disc_concat.flush().await.map_err(|e| e.to_string())?;
     drop(disc_concat);
 
-    let final_args = vec![
+    let mut final_args = vec![
         "-y".into(),
         "-f".into(),
         "concat".into(),
@@ -465,18 +641,23 @@ async fn merge_single_track(
         disc_concat_path,
         "-c".into(),
         "copy".into(),
-        output_file.to_string(),
     ];
-    run_ffmpeg(ffmpeg, &final_args).await
+    push_format_output_args(&mut final_args, format, true);
+    final_args.push(output_file.to_string());
+    run_ffmpeg(app_handle, task_id, ffmpeg, &final_args, cancelled).await
 }
 
 /// 合并独立视频轨与独立音频轨（`#EXT-X-MEDIA:TYPE=AUDIO` 音视频分离流）
 async fn merge_dual_tracks(
+    app_handle: &AppHandle,
+    task_id: &str,
     ffmpeg: &str,
     temp_dir: &str,
     video_items: &[&MergeItem],
     audio_items: &[&MergeItem],
     output_file: &str,
+    format: OutputFormat,
+    cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<(), String> {
     let (v_input, v_kind) = prepare_track_input(temp_dir, "v_", video_items)
         .await
@@ -503,31 +684,59 @@ async fn merge_dual_tracks(
         if use_audio_bsf {
             args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
         }
+        push_format_output_args(&mut args, format, true);
         args.push(output_file.to_string());
         args
     };
 
-    let prefer_bsf = !a_kind.is_fmp4();
-    match run_ffmpeg(ffmpeg, &build_mux_args(prefer_bsf)).await {
+    let prefer_bsf = !a_kind.is_fmp4() && format != OutputFormat::Ts;
+    match run_ffmpeg(app_handle, task_id, ffmpeg, &build_mux_args(prefer_bsf), cancelled).await {
         Ok(()) => Ok(()),
         Err(first_err) => {
+            if first_err.contains("取消") {
+                return Err(first_err);
+            }
             log::warn!(
                 "双流直接混流失败（prefer_bsf={}），尝试切换 bsf 后重试: {}",
                 prefer_bsf,
                 first_err
             );
-            if run_ffmpeg(ffmpeg, &build_mux_args(!prefer_bsf)).await.is_ok() {
+            if let Ok(()) =
+                run_ffmpeg(app_handle, task_id, ffmpeg, &build_mux_args(!prefer_bsf), cancelled)
+                    .await
+            {
                 return Ok(());
             }
 
-            // 如果双输入直接混流仍因时间戳或 discontinuity 失败，先把两条轨道分别规范化为临时 mp4 再无损混流
             log::warn!("双流直接混流失败，回退为分别整理轨道后再混流");
             let v_mp4 = format!("{}/v_normalized.mp4", temp_dir);
             let a_mp4 = format!("{}/a_normalized.mp4", temp_dir);
-            merge_single_track(ffmpeg, temp_dir, "v_norm_", video_items, &v_mp4).await?;
-            merge_single_track(ffmpeg, temp_dir, "a_norm_", audio_items, &a_mp4).await?;
+            merge_single_track(
+                app_handle,
+                task_id,
+                ffmpeg,
+                temp_dir,
+                "v_norm_",
+                video_items,
+                &v_mp4,
+                OutputFormat::Mp4,
+                cancelled,
+            )
+            .await?;
+            merge_single_track(
+                app_handle,
+                task_id,
+                ffmpeg,
+                temp_dir,
+                "a_norm_",
+                audio_items,
+                &a_mp4,
+                OutputFormat::Mp4,
+                cancelled,
+            )
+            .await?;
 
-            let mux_args = vec![
+            let mut mux_args = vec![
                 "-y".into(),
                 "-i".into(),
                 v_mp4,
@@ -540,14 +749,83 @@ async fn merge_dual_tracks(
                 "-map".into(),
                 "1:a:0".into(),
                 "-shortest".into(),
-                output_file.to_string(),
             ];
-            run_ffmpeg(ffmpeg, &mux_args).await
+            push_format_output_args(&mut mux_args, format, true);
+            mux_args.push(output_file.to_string());
+            run_ffmpeg(app_handle, task_id, ffmpeg, &mux_args, cancelled).await
         }
     }
 }
 
-/// 使用 ffmpeg 合并分片为 MP4（支持单流、fMP4、Discontinuity 及音视频分离双流）
+/// 尝试将 WebVTT 字幕内封到已合并的视频文件中；同时导出同名外挂 `.vtt` 文件确保字幕可用
+async fn attach_subtitle_if_possible(
+    app_handle: &AppHandle,
+    task_id: &str,
+    ffmpeg: &str,
+    temp_dir: &str,
+    vtt_path: &str,
+    video_output_path: &PathBuf,
+    format: OutputFormat,
+    cancelled: Option<&AtomicBool>,
+) {
+    // 1. 先保存一份外挂 .vtt 同名文件在输出目录旁
+    let sidecar_vtt = video_output_path.with_extension("vtt");
+    if let Err(e) = tokio::fs::copy(vtt_path, &sidecar_vtt).await {
+        log::warn!("导出旁路字幕文件失败: {}", e);
+    } else {
+        log::info!("已导出外挂字幕: {}", sidecar_vtt.display());
+    }
+
+    // TS 容器通常不直接封装 mov_text/webvtt，保留旁路 .vtt 即可
+    if format == OutputFormat::Ts {
+        return;
+    }
+
+    let sub_codec = match format {
+        OutputFormat::Mp4 => "mov_text",
+        OutputFormat::Mkv => "webvtt",
+        OutputFormat::Ts => return,
+    };
+
+    let muxed_tmp = format!("{}/with_sub_output.{}", temp_dir, format.extension());
+    let video_str = video_output_path.to_string_lossy().to_string();
+    let args = vec![
+        "-y".into(),
+        "-i".into(),
+        video_str.clone(),
+        "-i".into(),
+        vtt_path.to_string(),
+        "-map".into(),
+        "0".into(),
+        "-map".into(),
+        "1:0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-c:s".into(),
+        sub_codec.into(),
+        muxed_tmp.clone(),
+    ];
+
+    match run_ffmpeg(app_handle, task_id, ffmpeg, &args, cancelled).await {
+        Ok(()) => {
+            if let Err(e) = tokio::fs::rename(&muxed_tmp, video_output_path).await {
+                let _ = tokio::fs::copy(&muxed_tmp, video_output_path).await;
+                let _ = tokio::fs::remove_file(&muxed_tmp).await;
+                log::debug!("替换内封字幕成品（copy fallback）: {:?}", e);
+            }
+            log::info!("已将字幕内封至 {}", video_output_path.display());
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&muxed_tmp).await;
+            log::warn!(
+                "内封字幕到视频容器失败（已保留旁路 .vtt 字幕，不影响视频成品）: {}",
+                e
+            );
+        }
+    }
+}
+
+/// 使用 ffmpeg 合并分片为目标格式（支持 MP4/MKV/TS、并发门控、单流、fMP4、Discontinuity、双流及外挂字幕）
 pub async fn merge_files(
     id: String,
     name: &str,
@@ -555,6 +833,8 @@ pub async fn merge_files(
     temp_dir: &str,
     output_dir: &str,
     app_handle: AppHandle,
+    output_format: OutputFormat,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
     let video_items: Vec<&MergeItem> = items
         .iter()
@@ -564,13 +844,31 @@ pub async fn merge_files(
         .iter()
         .filter(|i| i.track == MergeTrack::Audio)
         .collect();
+    let subtitle_items: Vec<&MergeItem> = items
+        .iter()
+        .filter(|i| i.track == MergeTrack::Subtitle)
+        .collect();
 
     if video_items.is_empty() && audio_items.is_empty() {
         return Err(anyhow::anyhow!("没有可合并的媒体分片"));
     }
 
+    // 合并并发控制（防止多个任务同时执行 FFmpeg 打满磁盘 I/O）
+    let local_cancel = AtomicBool::new(false);
+    let cancel_ref = cancelled.unwrap_or(&local_cancel);
+    let manager = app_handle.try_state::<DownloadManager>();
+    let _merge_permit = if let Some(ref mgr) = manager {
+        match mgr.merge_limiter.acquire(cancel_ref).await {
+            Some(permit) => Some(permit),
+            None => return Err(anyhow::anyhow!("合并等待期间任务已取消")),
+        }
+    } else {
+        None
+    };
+
     let sanitized_name = sanitize_filename(name);
-    let output_path = resolve_unique_output_path(output_dir, &sanitized_name);
+    let output_path =
+        resolve_unique_output_path(output_dir, &sanitized_name, output_format.extension());
     let output_file_str = output_path.to_string_lossy().to_string();
 
     let ffmpeg_path = resolve_ffmpeg_path_and_prepare(&app_handle).await?;
@@ -589,17 +887,64 @@ pub async fn merge_files(
     )?;
 
     let merge_res = if !video_items.is_empty() && !audio_items.is_empty() {
-        merge_dual_tracks(ffmpeg, temp_dir, &video_items, &audio_items, &output_file_str).await
+        merge_dual_tracks(
+            &app_handle,
+            &id,
+            ffmpeg,
+            temp_dir,
+            &video_items,
+            &audio_items,
+            &output_file_str,
+            output_format,
+            Some(cancel_ref),
+        )
+        .await
     } else if !video_items.is_empty() {
-        merge_single_track(ffmpeg, temp_dir, "", &video_items, &output_file_str).await
+        merge_single_track(
+            &app_handle,
+            &id,
+            ffmpeg,
+            temp_dir,
+            "",
+            &video_items,
+            &output_file_str,
+            output_format,
+            Some(cancel_ref),
+        )
+        .await
     } else {
-        merge_single_track(ffmpeg, temp_dir, "a_", &audio_items, &output_file_str).await
+        merge_single_track(
+            &app_handle,
+            &id,
+            ffmpeg,
+            temp_dir,
+            "a_",
+            &audio_items,
+            &output_file_str,
+            output_format,
+            Some(cancel_ref),
+        )
+        .await
     };
 
     if let Err(detail) = merge_res {
         log::error!("{} FFmpeg 合并失败:\n{}", id, detail);
         fail_merge(&app_handle, &id, &detail).await?;
         return Err(anyhow::anyhow!("FFmpeg 合并失败: {}", detail));
+    }
+
+    if let Ok(Some(vtt_path)) = prepare_subtitle_vtt(temp_dir, &subtitle_items).await {
+        attach_subtitle_if_possible(
+            &app_handle,
+            &id,
+            ffmpeg,
+            temp_dir,
+            &vtt_path,
+            &output_path,
+            output_format,
+            Some(cancel_ref),
+        )
+        .await;
     }
 
     app_handle.emit(

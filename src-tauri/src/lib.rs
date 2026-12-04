@@ -1,6 +1,7 @@
 use crate::commands::{
     cancel_download, check_update, delete_download, delete_file, force_merge, get_cpu_info,
-    probe_m3u8, save_settings, save_store_file, send_notification_cmd, start_download,
+    open_folder, path_exists, probe_m3u8, reveal_file_in_explorer, save_settings, save_store_file,
+    send_notification_cmd, start_download, stop_live_download,
 };
 use crate::download_manager::DownloadManager;
 use std::time::Duration;
@@ -119,8 +120,11 @@ pub fn run() {
                                 println!("Linux: 初始窗口已彻底销毁，准备后台运行");
                             }
                         } else {
-                            println!("用户请求退出，正在关闭程序...");
+                            println!("用户请求退出，正在清理任务并关闭程序...");
                             log::info!("Exit the application...");
+                            if let Some(mgr) = app_handle.try_state::<DownloadManager>() {
+                                tauri::async_runtime::block_on(mgr.cancel_all_and_cleanup());
+                            }
                             app_handle.exit(0);
                         }
                     }
@@ -132,11 +136,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_download,
             probe_m3u8,
+            stop_live_download,
             cancel_download,
             delete_download,
             force_merge,
             get_cpu_info,
             delete_file,
+            path_exists,
+            open_folder,
+            reveal_file_in_explorer,
             save_settings,
             check_update,
             save_store_file,
@@ -150,7 +158,6 @@ pub fn run() {
             // 拦截应用级退出事件 (Wayland 强制关闭 / 窗口销毁后的兜底)
             // ==========================================
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // code.is_none() 表示这是由于最后一个窗口被系统销毁触发的隐式退出
                 if code.is_none() {
                     let should_minimize = app_handle
                         .store("settings.dat")
@@ -160,11 +167,13 @@ pub fn run() {
                         .unwrap_or(true);
 
                     if should_minimize {
-                        // 阻止进程死亡，托盘存活！
                         api.prevent_exit();
                         println!("Wayland/Linux 退出拦截：已阻止进程退出，保持托盘后台运行");
+                        return;
                     }
-                    // 如果 should_minimize 为 false，这里什么都不做，程序将顺理成章地真正退出。
+                }
+                if let Some(mgr) = app_handle.try_state::<DownloadManager>() {
+                    tauri::async_runtime::block_on(mgr.cancel_all_and_cleanup());
                 }
             }
         });
@@ -251,7 +260,7 @@ pub fn create_main_window(app: &AppHandle, url: &str) -> Option<tauri::WebviewWi
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
         .title("m3u8下载器")
         .inner_size(1200.0, 750.0)
-        .min_inner_size(1200.0, 750.0)
+        .min_inner_size(960.0, 640.0)
         .center();
 
     #[cfg(target_os = "macos")]
@@ -303,8 +312,11 @@ pub fn create_main_window(app: &AppHandle, url: &str) -> Option<tauri::WebviewWi
                             println!("Linux: 重新创建的窗口已销毁");
                         }
                     } else {
-                        println!("用户请求退出，正在关闭程序...");
+                        println!("用户请求退出，正在清理任务并关闭程序...");
                         log::info!("Exit the application...");
+                        if let Some(mgr) = app_handle.try_state::<DownloadManager>() {
+                            tauri::async_runtime::block_on(mgr.cancel_all_and_cleanup());
+                        }
                         app_handle.exit(0);
                     }
                 }
@@ -401,6 +413,9 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "quit" => {
                 log::info!("Exit the application...");
+                if let Some(mgr) = app.try_state::<DownloadManager>() {
+                    tauri::async_runtime::block_on(mgr.cancel_all_and_cleanup());
+                }
                 app.exit(0);
             }
             _ => {
