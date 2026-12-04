@@ -15,6 +15,7 @@ import {
 } from "@vicons/ionicons5";
 import { ref, shallowRef, computed } from "vue";
 import { marked } from "marked";
+import { X } from "@lucide/vue";
 
 // 引入官方的 updater 和 process 插件 API
 import { check } from "@tauri-apps/plugin-updater";
@@ -23,6 +24,9 @@ import { createMockUpdate } from "@/utils/mockUpdate.js";
 
 const version = import.meta.env.VITE_APP_VERSION;
 const settingStore = useSettingStore();
+const isWindows =
+    /windows/i.test(navigator.userAgent) ||
+    /win/i.test(navigator.platform || "");
 
 const selectFolder = async () => {
     const selectDirectory = await open({
@@ -297,6 +301,19 @@ const cancelUpdateDownload = async () => {
         await currentUpdate.value?.close();
     } catch (_) {
         // 忽略关闭错误
+    }
+    updateModalVisible.value = false;
+};
+
+// 统一关闭检查更新弹窗（检查中/下载中会同步取消对应操作）
+const handleCloseUpdateModal = () => {
+    if (updateModalStatus.value === "checking") {
+        cancelCheckUpdate();
+        return;
+    }
+    if (updateModalStatus.value === "downloading") {
+        cancelUpdateDownload();
+        return;
     }
     updateModalVisible.value = false;
 };
@@ -700,10 +717,20 @@ const restartApp = async () => {
         <div class="update-container">
             <!-- 头部 -->
             <div class="update-header">
-                <n-icon :size="20" color="#fff">
-                    <CloudDownloadOutline />
-                </n-icon>
-                <span class="update-header-title">检查更新</span>
+                <div class="update-header-left">
+                    <n-icon :size="20" color="#fff">
+                        <CloudDownloadOutline />
+                    </n-icon>
+                    <span class="update-header-title">检查更新</span>
+                </div>
+                <button
+                    type="button"
+                    class="update-close-btn"
+                    aria-label="关闭"
+                    @click="handleCloseUpdateModal"
+                >
+                    <X :size="18" :stroke-width="2" />
+                </button>
             </div>
 
             <!-- 内容区 -->
@@ -777,13 +804,6 @@ const restartApp = async () => {
                         class="release-body"
                         v-html="renderedLatestBody"
                     ></div>
-                    <div class="update-actions">
-                        <n-button
-                            type="primary"
-                            @click="updateModalVisible = false"
-                            >关闭</n-button
-                        >
-                    </div>
                 </template>
 
                 <!-- 下载中 -->
@@ -812,10 +832,18 @@ const restartApp = async () => {
                             <CheckmarkCircleOutline />
                         </n-icon>
                         <p class="update-success-title">更新已准备就绪</p>
-                        <p class="update-success-sub">重启应用即可完成更新</p>
+                        <p class="update-success-sub">
+                            {{
+                                isWindows
+                                    ? "点击立即重启将自动安装并重启应用"
+                                    : "重启应用即可完成更新"
+                            }}
+                        </p>
                     </div>
                     <div class="update-actions">
-                        <n-button @click="installLater">稍后重启</n-button>
+                        <n-button v-if="!isWindows" @click="installLater">
+                            稍后重启
+                        </n-button>
                         <n-button type="primary" @click="restartApp">
                             立即重启
                         </n-button>
@@ -837,9 +865,6 @@ const restartApp = async () => {
                         </p>
                     </div>
                     <div class="update-actions">
-                        <n-button @click="updateModalVisible = false"
-                            >关闭</n-button
-                        >
                         <n-button
                             type="primary"
                             @click="onCheckUpdateClick($event)"
@@ -1036,14 +1061,40 @@ const restartApp = async () => {
 .update-header {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 12px 20px;
+    justify-content: space-between;
+    padding: 12px 16px 12px 20px;
     background: linear-gradient(135deg, #18a058, #1ba059);
+
+    &-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
 
     &-title {
         font-size: 1rem;
         font-weight: 600;
         color: #fff;
+    }
+
+    .update-close-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.9);
+        cursor: pointer;
+        transition: background-color 0.2s, color 0.2s;
+
+        &:hover {
+            background-color: rgba(255, 255, 255, 0.2);
+            color: #fff;
+        }
     }
 }
 
