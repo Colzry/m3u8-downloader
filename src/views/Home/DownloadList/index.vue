@@ -7,6 +7,7 @@ import { useMessage } from "naive-ui";
 import { openFolder } from "@/utils/fs.js";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, reactive, computed } from "vue";
+import { Trash2, Pause, Download } from "@lucide/vue";
 
 const message = useMessage();
 const showModal = ref(false);
@@ -704,9 +705,23 @@ onUnmounted(() => {
                             @positive-click="handleDeleteSelected"
                         >
                             <template #trigger>
-                                <n-button size="small" type="error" ghost
-                                    >删除</n-button
-                                >
+                                <span class="opera-trigger">
+                                    <n-tooltip trigger="hover">
+                                        <template #trigger>
+                                            <n-button
+                                                size="small"
+                                                type="error"
+                                                ghost
+                                                aria-label="删除选中"
+                                            >
+                                                <template #icon>
+                                                    <Trash2 :size="15" :stroke-width="2" />
+                                                </template>
+                                            </n-button>
+                                        </template>
+                                        删除选中
+                                    </n-tooltip>
+                                </span>
                             </template>
                             你确认要删除吗？
                         </n-popconfirm>
@@ -716,9 +731,23 @@ onUnmounted(() => {
                             @positive-click="handleCancelSelected"
                         >
                             <template #trigger>
-                                <n-button size="small" type="warning" ghost
-                                    >取消</n-button
-                                >
+                                <span class="opera-trigger">
+                                    <n-tooltip trigger="hover">
+                                        <template #trigger>
+                                            <n-button
+                                                size="small"
+                                                type="warning"
+                                                ghost
+                                                aria-label="取消选中"
+                                            >
+                                                <template #icon>
+                                                    <Pause :size="15" :stroke-width="2" />
+                                                </template>
+                                            </n-button>
+                                        </template>
+                                        取消选中
+                                    </n-tooltip>
+                                </span>
                             </template>
                             你确认要取消选中的下载吗？
                         </n-popconfirm>
@@ -728,9 +757,23 @@ onUnmounted(() => {
                             @positive-click="handleDownloadSelected"
                         >
                             <template #trigger>
-                                <n-button size="small" type="primary" ghost
-                                    >下载</n-button
-                                >
+                                <span class="opera-trigger">
+                                    <n-tooltip trigger="hover">
+                                        <template #trigger>
+                                            <n-button
+                                                size="small"
+                                                type="primary"
+                                                ghost
+                                                aria-label="下载选中"
+                                            >
+                                                <template #icon>
+                                                    <Download :size="15" :stroke-width="2" />
+                                                </template>
+                                            </n-button>
+                                        </template>
+                                        下载选中
+                                    </n-tooltip>
+                                </span>
                             </template>
                             你确认要下载吗？
                         </n-popconfirm>

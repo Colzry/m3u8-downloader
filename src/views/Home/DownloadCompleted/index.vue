@@ -7,6 +7,7 @@ import { useSettingStore } from "@/store/SettingStore.js";
 import DownloadItem from "@/views/Home/components/DownloadItem.vue";
 import { openFolder } from "@/utils/fs.js";
 import { useModal, useMessage, NCheckbox } from "naive-ui";
+import { Trash2 } from "@lucide/vue";
 
 const downloadedStore = useDownloadedStore();
 const settingStore = useSettingStore();
@@ -131,13 +132,22 @@ onUnmounted(() => {
                         />
                     </div>
                     <div class="opera-ctr">
-                        <n-button
-                            @click="handleDeleteSelected"
-                            size="small"
-                            type="error"
-                            ghost
-                            >删除</n-button
-                        >
+                        <n-tooltip trigger="hover">
+                            <template #trigger>
+                                <n-button
+                                    @click="handleDeleteSelected"
+                                    size="small"
+                                    type="error"
+                                    ghost
+                                    aria-label="删除选中"
+                                >
+                                    <template #icon>
+                                        <Trash2 :size="15" :stroke-width="2" />
+                                    </template>
+                                </n-button>
+                            </template>
+                            删除选中
+                        </n-tooltip>
                     </div>
                 </div>
                 <download-item

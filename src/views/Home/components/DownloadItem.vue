@@ -5,6 +5,18 @@ import { computed, h, ref } from "vue";
 import { useDownloadingStore } from "@/store/DownloadingStore.js";
 import { useDownloadedStore } from "@/store/DownloadedStore.js";
 import { useSettingStore } from "@/store/SettingStore.js";
+import {
+    Trash2,
+    Download,
+    Play,
+    RotateCcw,
+    RefreshCw,
+    Combine,
+    CircleStop,
+    Pause,
+    X,
+    FolderOpen,
+} from "@lucide/vue";
 
 const message = useMessage();
 const props = defineProps({
@@ -247,7 +259,7 @@ const deleteDownloaded = async () => {
                     </span>
                 </div>
                 <div class="operation-wrap">
-                    <!-- 显示删除 -->
+                    <!-- 删除未合并任务 -->
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
@@ -255,36 +267,91 @@ const deleteDownloaded = async () => {
                         v-if="!isMerged"
                     >
                         <template #trigger>
-                            <span class="opera-btn">删除</span>
+                            <span class="opera-trigger">
+                                <n-tooltip trigger="hover">
+                                    <template #trigger>
+                                        <button
+                                            type="button"
+                                            class="opera-btn opera-btn--danger"
+                                            aria-label="删除"
+                                        >
+                                            <Trash2 :size="15" :stroke-width="2" />
+                                        </button>
+                                    </template>
+                                    删除
+                                </n-tooltip>
+                            </span>
                         </template>
                         你确认要删除吗？
                     </n-popconfirm>
-                    <span
-                        class="opera-btn"
-                        v-if="isMerged && status === 5"
-                        @click="deleteDownloaded"
-                        >删除</span
-                    >
-                    <!-- 未下载过：显示开始下载 -->
-                    <span
-                        class="opera-btn"
-                        v-if="!isMerged && status === 10"
-                        @click="startTask"
-                        >开始下载</span
-                    >
-                    <!-- 已取消 / 下载失败：显示继续/重试、刷新链接续传与强制合并 -->
-                    <span
-                        class="opera-btn"
+                    <!-- 删除已下载任务 -->
+                    <n-tooltip v-if="isMerged && status === 5" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn opera-btn--danger"
+                                aria-label="删除"
+                                @click="deleteDownloaded"
+                            >
+                                <Trash2 :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        删除
+                    </n-tooltip>
+                    <!-- 未下载过：开始下载 -->
+                    <n-tooltip v-if="!isMerged && status === 10" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn"
+                                aria-label="开始下载"
+                                @click="startTask"
+                            >
+                                <Download :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        开始下载
+                    </n-tooltip>
+                    <!-- 已取消 / 下载失败：继续下载 / 重试下载 -->
+                    <n-tooltip
                         v-if="!isMerged && (status === 0 || status === 401)"
-                        @click="continueTask"
-                        >{{ status === 401 ? "重试下载" : "继续下载" }}</span
+                        trigger="hover"
                     >
-                    <span
-                        class="opera-btn"
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn"
+                                :aria-label="status === 401 ? '重试下载' : '继续下载'"
+                                @click="continueTask"
+                            >
+                                <RotateCcw
+                                    v-if="status === 401"
+                                    :size="15"
+                                    :stroke-width="2"
+                                />
+                                <Play v-else :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        {{ status === 401 ? "重试下载" : "继续下载" }}
+                    </n-tooltip>
+                    <!-- 刷新链接续传 -->
+                    <n-tooltip
                         v-if="!isMerged && (status === 0 || status === 401)"
-                        @click="openRefreshModal"
-                        >刷新续传</span
+                        trigger="hover"
                     >
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn opera-btn--warn"
+                                aria-label="刷新续传"
+                                @click="openRefreshModal"
+                            >
+                                <RefreshCw :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        刷新续传
+                    </n-tooltip>
+                    <!-- 已取消 / 下载失败：强制合并 -->
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
@@ -296,31 +363,65 @@ const deleteDownloaded = async () => {
                         "
                     >
                         <template #trigger>
-                            <span class="opera-btn">强制合并</span>
+                            <span class="opera-trigger">
+                                <n-tooltip trigger="hover">
+                                    <template #trigger>
+                                        <button
+                                            type="button"
+                                            class="opera-btn opera-btn--warn"
+                                            aria-label="强制合并"
+                                        >
+                                            <Combine :size="15" :stroke-width="2" />
+                                        </button>
+                                    </template>
+                                    强制合并
+                                </n-tooltip>
+                            </span>
                         </template>
                         仅合并已下载的分片，缺失部分将跳过，是否继续？
                     </n-popconfirm>
-                    <!-- 合并失败：显示重新合并与重新下载 -->
-                    <span
-                        class="opera-btn"
-                        v-if="!isMerged && status === 400"
-                        @click="forceMerge"
-                        >重新合并</span
-                    >
-                    <span
-                        class="opera-btn"
-                        v-if="!isMerged && status === 400"
-                        @click="continueTask"
-                        >重新下载</span
-                    >
-                    <!-- 等待中：显示取消等待 -->
-                    <span
-                        class="opera-btn"
-                        v-if="!isMerged && status === 1"
-                        @click="cancelTask"
-                        >取消等待</span
-                    >
-                    <!-- 下载中：直播显示停止并合并；点播显示强制合并与取消 -->
+                    <!-- 合并失败：重新合并 / 重新下载 -->
+                    <n-tooltip v-if="!isMerged && status === 400" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn"
+                                aria-label="重新合并"
+                                @click="forceMerge"
+                            >
+                                <Combine :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        重新合并
+                    </n-tooltip>
+                    <n-tooltip v-if="!isMerged && status === 400" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn"
+                                aria-label="重新下载"
+                                @click="continueTask"
+                            >
+                                <RotateCcw :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        重新下载
+                    </n-tooltip>
+                    <!-- 等待中：取消等待 -->
+                    <n-tooltip v-if="!isMerged && status === 1" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn opera-btn--warn"
+                                aria-label="取消等待"
+                                @click="cancelTask"
+                            >
+                                <X :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        取消等待
+                    </n-tooltip>
+                    <!-- 下载中：直播显示停止并合并；取消下载；点播显示强制合并 -->
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
@@ -328,16 +429,36 @@ const deleteDownloaded = async () => {
                         v-if="!isMerged && status === 2 && isLiveRecording"
                     >
                         <template #trigger>
-                            <span class="opera-btn">停止并合并</span>
+                            <span class="opera-trigger">
+                                <n-tooltip trigger="hover">
+                                    <template #trigger>
+                                        <button
+                                            type="button"
+                                            class="opera-btn opera-btn--warn"
+                                            aria-label="停止并合并"
+                                        >
+                                            <CircleStop :size="15" :stroke-width="2" />
+                                        </button>
+                                    </template>
+                                    停止并合并
+                                </n-tooltip>
+                            </span>
                         </template>
                         将停止拉取直播新分片并立即合并已录制内容，是否继续？
                     </n-popconfirm>
-                    <span
-                        class="opera-btn"
-                        v-if="!isMerged && status === 2"
-                        @click="cancelTask"
-                        >取消</span
-                    >
+                    <n-tooltip v-if="!isMerged && status === 2" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn opera-btn--warn"
+                                aria-label="取消下载"
+                                @click="cancelTask"
+                            >
+                                <Pause :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        取消下载
+                    </n-tooltip>
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
@@ -350,17 +471,37 @@ const deleteDownloaded = async () => {
                         "
                     >
                         <template #trigger>
-                            <span class="opera-btn">强制合并</span>
+                            <span class="opera-trigger">
+                                <n-tooltip trigger="hover">
+                                    <template #trigger>
+                                        <button
+                                            type="button"
+                                            class="opera-btn opera-btn--warn"
+                                            aria-label="强制合并"
+                                        >
+                                            <Combine :size="15" :stroke-width="2" />
+                                        </button>
+                                    </template>
+                                    强制合并
+                                </n-tooltip>
+                            </span>
                         </template>
                         将取消下载并仅合并已下载的分片，是否继续？
                     </n-popconfirm>
-                    <!-- 合并完成：显示打开 -->
-                    <span
-                        class="opera-btn"
-                        v-if="isMerged && status === 5"
-                        @click="downloadedStore.showFileInExplorer(props.id)"
-                        >打开</span
-                    >
+                    <!-- 合并完成：打开所在目录 -->
+                    <n-tooltip v-if="isMerged && status === 5" trigger="hover">
+                        <template #trigger>
+                            <button
+                                type="button"
+                                class="opera-btn"
+                                aria-label="打开"
+                                @click="downloadedStore.showFileInExplorer(props.id)"
+                            >
+                                <FolderOpen :size="15" :stroke-width="2" />
+                            </button>
+                        </template>
+                        打开所在目录
+                    </n-tooltip>
                 </div>
             </div>
             <div class="progress-wrap" v-if="!isMerged && status === 2">
@@ -485,23 +626,43 @@ const deleteDownloaded = async () => {
                 }
             }
             .operation-wrap:last-child {
-                margin-right: 20px;
+                margin-right: 12px;
             }
             .operation-wrap {
                 display: flex;
                 flex-direction: row;
+                align-items: center;
+                gap: 4px;
                 flex-shrink: 0;
                 white-space: nowrap;
+                .opera-trigger {
+                    display: inline-flex;
+                    align-items: center;
+                }
                 .opera-btn {
-                    display: inline-block;
-                    font-size: 0.75rem;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    width: 26px;
+                    height: 26px;
+                    padding: 0;
+                    border: none;
+                    background: transparent;
+                    border-radius: 6px;
                     cursor: pointer;
-                    padding: 5px 4px;
-                    transition: color 0.4s;
                     color: #666;
-                    white-space: nowrap;
+                    transition: color 0.2s, background-color 0.2s;
                     &:hover {
-                        color: #1ba059;
+                        color: #18a058;
+                        background-color: rgba(24, 160, 88, 0.1);
+                    }
+                    &--warn:hover {
+                        color: #f0a020;
+                        background-color: rgba(240, 160, 32, 0.12);
+                    }
+                    &--danger:hover {
+                        color: #d03050;
+                        background-color: rgba(208, 48, 80, 0.1);
                     }
                 }
             }
