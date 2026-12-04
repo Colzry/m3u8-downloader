@@ -20,12 +20,21 @@ const formData = reactive({
     headers: {},
     customKey: "",
     baseUrl: "",
+    outputFormat: "",
     selectedVideoUrl: null,
     selectedAudioUrl: null,
+    selectedSubtitleUrl: null,
 });
 
 const probing = ref(false);
 const probeResult = ref(null);
+
+const OUTPUT_FORMAT_OPTIONS = [
+    { label: "跟随全局设置", value: "" },
+    { label: "MP4", value: "mp4" },
+    { label: "MKV（推荐带多字幕）", value: "mkv" },
+    { label: "TS", value: "ts" },
+];
 
 const resetFormData = () => {
     formData.videoUrl = "";
@@ -35,8 +44,10 @@ const resetFormData = () => {
     formData.headers = {};
     formData.customKey = "";
     formData.baseUrl = "";
+    formData.outputFormat = "";
     formData.selectedVideoUrl = null;
     formData.selectedAudioUrl = null;
+    formData.selectedSubtitleUrl = null;
     probeResult.value = null;
 };
 
@@ -45,7 +56,7 @@ const headerEntries = ref([{ key: "", value: "" }]);
 const userAgentOptions = [
     {
         label: "Chrome",
-        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
     },
     {
         label: "Firefox",
@@ -153,9 +164,11 @@ const handleDeleteSelected = async () => {
 // 取消选择的下载
 const handleCancelSelected = async () => {
     if (handleSelectedNull()) return;
-    for (const id of downloadingStore.selectedItems) {
-        downloadingStore.cancelDownload(id).then(() => {});
-    }
+    await Promise.all(
+        downloadingStore.selectedItems.map((id) =>
+            downloadingStore.cancelDownload(id),
+        ),
+    );
     downloadingStore.clearSelectedItems();
     message.success("已取消");
 };
@@ -208,6 +221,7 @@ const selectLocalM3u8 = async () => {
         probeResult.value = null;
         formData.selectedVideoUrl = null;
         formData.selectedAudioUrl = null;
+        formData.selectedSubtitleUrl = null;
         if (!formData.videoName?.trim()) {
             const fileName = selected.split(/[\\/]/).pop() || "";
             formData.videoName = fileName.replace(/\.(m3u8|m3u|txt)$/i, "");
@@ -215,7 +229,7 @@ const selectLocalM3u8 = async () => {
     }
 };
 
-// 探测 Master Playlist 画质与音轨
+// 探测 Master Playlist 画质、音轨与字幕轨
 const handleProbeStream = async () => {
     const url = formData.videoUrl?.trim();
     if (!url) {
@@ -227,6 +241,7 @@ const handleProbeStream = async () => {
     probeResult.value = null;
     formData.selectedVideoUrl = null;
     formData.selectedAudioUrl = null;
+    formData.selectedSubtitleUrl = null;
 
     try {
         const res = await invoke("probe_m3u8", {
@@ -239,7 +254,6 @@ const handleProbeStream = async () => {
         if (res.isMaster && res.variants?.length > 0) {
             const best = res.variants[0];
             formData.selectedVideoUrl = best.url;
-            // 自动匹配默认独立音轨
             if (best.audioGroup && res.audioTracks?.length > 0) {
                 const groupTracks = res.audioTracks.filter(
                     (a) => a.groupId === best.audioGroup,
@@ -250,10 +264,20 @@ const handleProbeStream = async () => {
                     groupTracks[0];
                 formData.selectedAudioUrl = matched ? matched.url : null;
             }
+            if (best.subtitleGroup && res.subtitleTracks?.length > 0) {
+                const subTracks = res.subtitleTracks.filter(
+                    (s) => s.groupId === best.subtitleGroup,
+                );
+                const matchedSub =
+                    subTracks.find((s) => s.isDefault) ||
+                    subTracks.find((s) => s.autoselect) ||
+                    subTracks[0];
+                formData.selectedSubtitleUrl = matchedSub ? matchedSub.url : null;
+            }
             message.success(`检测到 ${res.variants.length} 个画质选项`);
         } else {
             message.success(
-                `媒体流共 ${res.segmentCount ?? 0} 个分片${res.isLive ? "（提示：检测到直播/未完结流）" : ""}`,
+                `媒体流共 ${res.segmentCount ?? 0} 个分片${res.isLive ? "（检测到无 #EXT-X-ENDLIST，将启用直播录制模式）" : ""}`,
             );
         }
     } catch (e) {
@@ -288,19 +312,29 @@ const audioTrackOptions = computed(() => {
     return list;
 });
 
+const subtitleTrackOptions = computed(() => {
+    const tracks = probeResult.value?.subtitleTracks || [];
+    if (tracks.length === 0) return [];
+    const list = tracks.map((s) => ({
+        label: `${s.name}${s.language ? ` (${s.language})` : ""}${s.isDefault ? " [默认]" : ""}`,
+        value: s.url,
+    }));
+    list.push({ label: "不下载字幕", value: "" });
+    return list;
+});
+
 const onVideoUrlChange = () => {
     probeResult.value = null;
     formData.selectedVideoUrl = null;
     formData.selectedAudioUrl = null;
+    formData.selectedSubtitleUrl = null;
 };
 
 const onVariantChange = (videoUrl) => {
     formData.selectedVideoUrl = videoUrl;
-    if (!probeResult.value?.variants || !probeResult.value?.audioTracks?.length) {
-        return;
-    }
+    if (!probeResult.value?.variants) return;
     const chosen = probeResult.value.variants.find((v) => v.url === videoUrl);
-    if (chosen?.audioGroup) {
+    if (chosen?.audioGroup && probeResult.value?.audioTracks?.length) {
         const groupTracks = probeResult.value.audioTracks.filter(
             (a) => a.groupId === chosen.audioGroup,
         );
@@ -309,6 +343,16 @@ const onVariantChange = (videoUrl) => {
             groupTracks.find((a) => a.autoselect) ||
             groupTracks[0];
         formData.selectedAudioUrl = matched ? matched.url : null;
+    }
+    if (chosen?.subtitleGroup && probeResult.value?.subtitleTracks?.length) {
+        const subTracks = probeResult.value.subtitleTracks.filter(
+            (s) => s.groupId === chosen.subtitleGroup,
+        );
+        const matchedSub =
+            subTracks.find((s) => s.isDefault) ||
+            subTracks.find((s) => s.autoselect) ||
+            subTracks[0];
+        formData.selectedSubtitleUrl = matchedSub ? matchedSub.url : null;
     }
 };
 
@@ -355,8 +399,10 @@ const addToListHandle = (item) => {
         headers: { ...(formData.headers || {}) },
         customKey: formData.customKey?.trim() || null,
         baseUrl: formData.baseUrl?.trim() || null,
+        outputFormat: formData.outputFormat || settingStore.outputFormat || "mp4",
         selectedVideoUrl: item.selectedVideoUrl || null,
         selectedAudioUrl: item.selectedAudioUrl || null,
+        selectedSubtitleUrl: item.selectedSubtitleUrl || null,
     });
     return id; // 成功返回 ID
 };
@@ -376,6 +422,7 @@ const handleAddClick = async () => {
                 videoUrl: formData.videoUrl,
                 selectedVideoUrl: formData.selectedVideoUrl,
                 selectedAudioUrl: formData.selectedAudioUrl,
+                selectedSubtitleUrl: formData.selectedSubtitleUrl,
             });
             message.success("添加成功");
             join_loading.value = false;
@@ -413,6 +460,7 @@ const handleNowClick = async () => {
                 videoUrl: formData.videoUrl,
                 selectedVideoUrl: formData.selectedVideoUrl,
                 selectedAudioUrl: formData.selectedAudioUrl,
+                selectedSubtitleUrl: formData.selectedSubtitleUrl,
             });
             downloadingStore.startDownload(id).then();
             message.success("开始下载");
@@ -467,21 +515,18 @@ const updateHeadersObject = () => {
 import { getCurrentWindow } from "@tauri-apps/api/window";
 let unlisten = null; // 用于清理监听器
 
-// 窗口 resize 事件回调
-const handleWindowResized = async () => {
+// 窗口 resize 事件回调：根据窗口高度动态计算每页条数
+const updateAdaptivePageSize = async () => {
     const appWindow = getCurrentWindow();
-    const isMaximized = await appWindow.isMaximized();
+    const scaleFactor = await appWindow.scaleFactor();
+    const physicalSize = await appWindow.innerSize();
+    const logicalHeight = physicalSize.height / (scaleFactor || 1);
+    const adaptive = Math.max(4, Math.floor((logicalHeight - 230) / 88));
+    downloadingStore.setPageSize(adaptive);
+};
 
-    if (isMaximized) {
-        // 最大化时，增加分页大小以显示更多项
-        downloadingStore.pagination.pageSize = 12;
-    } else {
-        // 还原时，恢复默认大小
-        downloadingStore.pagination.pageSize = 5;
-    }
-
-    // 重置当前页
-    downloadingStore.pagination.currentPage = 1;
+const handleWindowResized = () => {
+    updateAdaptivePageSize();
 };
 
 import { open } from "@tauri-apps/plugin-dialog";
@@ -614,8 +659,8 @@ const openRawHeadersModal = () => {
 };
 
 onMounted(async () => {
+    await updateAdaptivePageSize();
     const appWindow = getCurrentWindow();
-    // 监听 resize 事件
     unlisten = await appWindow.onResized(handleWindowResized);
 });
 
@@ -780,6 +825,16 @@ onUnmounted(() => {
                             placeholder="自动匹配对应音轨"
                         />
                     </n-form-item>
+                    <n-form-item
+                        v-if="probeResult?.isMaster && subtitleTrackOptions.length > 0"
+                        label="选择字幕"
+                    >
+                        <n-select
+                            v-model:value="formData.selectedSubtitleUrl"
+                            :options="subtitleTrackOptions"
+                            placeholder="自动匹配默认字幕"
+                        />
+                    </n-form-item>
                     <div
                         v-if="probeResult && !probeResult.isMaster"
                         style="margin: -8px 0 12px 80px; font-size: 12px; color: #18a058"
@@ -841,13 +896,21 @@ https://example.com/b.m3u8
                             placeholder="可选：AES-128 密钥（32位Hex / Base64 / data:URI）"
                         />
                     </div>
-                    <div style="display: flex; align-items: center; gap: 8px">
+                    <div style="margin-bottom: 8px; display: flex; align-items: center; gap: 8px">
                         <span style="width: 85px; color: #666; font-size: 12px; flex-shrink: 0">基准 URL</span>
                         <n-input
                             size="small"
                             clearable
                             v-model:value="formData.baseUrl"
                             placeholder="可选：用于解析离线/Data URI M3U8 中的相对路径"
+                        />
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px">
+                        <span style="width: 85px; color: #666; font-size: 12px; flex-shrink: 0">输出格式</span>
+                        <n-select
+                            size="small"
+                            v-model:value="formData.outputFormat"
+                            :options="OUTPUT_FORMAT_OPTIONS"
                         />
                     </div>
                 </div>

@@ -1,6 +1,11 @@
 <script setup>
 import { useModal, useMessage, NCheckbox } from "naive-ui";
 import { throttle } from "lodash";
+import { computed, h, ref } from "vue";
+import { useDownloadingStore } from "@/store/DownloadingStore.js";
+import { useDownloadedStore } from "@/store/DownloadedStore.js";
+import { useSettingStore } from "@/store/SettingStore.js";
+
 const message = useMessage();
 const props = defineProps({
     id: {
@@ -40,9 +45,7 @@ const props = defineProps({
         default: false,
     },
 });
-import { useDownloadingStore } from "@/store/DownloadingStore.js";
-import { useDownloadedStore } from "@/store/DownloadedStore.js";
-import { useSettingStore } from "@/store/SettingStore.js";
+
 const downloadingStore = useDownloadingStore();
 const downloadedStore = useDownloadedStore();
 const settingStore = useSettingStore();
@@ -53,12 +56,82 @@ const handleCheckboxChange = (checked) => {
     emit("select", props.id, checked);
 };
 
-// 强制合并（使用已下载的分片直接合并）
+// 高频实时状态（未触发持久化）优先展示
+const liveStat = computed(() => downloadingStore.liveStats[props.id] || null);
+const displayProgress = computed(
+    () => liveStat.value?.progress ?? props.progress ?? 0,
+);
+const displaySpeed = computed(
+    () => liveStat.value?.speed ?? props.speed ?? "0 KB/s",
+);
+const isLiveRecording = computed(() => Boolean(liveStat.value?.isLive));
+const details = computed(() => liveStat.value?.details || null);
+
+const formatBytes = (bytes) => {
+    if (!bytes || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024)
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+};
+
+const formatDuration = (secs) => {
+    if (!Number.isFinite(secs) || secs <= 0) return "";
+    const s = Math.round(secs);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return `${m}m${remS}s`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return `${h}h${remM}m`;
+};
+
+const chunkText = computed(() => {
+    if (!details.value) return "";
+    const { chunks, total_chunks, downloaded } = details.value;
+    const sizeText = downloaded > 0 ? ` · ${formatBytes(downloaded)}` : "";
+    if (isLiveRecording.value) {
+        return `已录 ${chunks} 片${sizeText}`;
+    }
+    return `${chunks}/${total_chunks}${sizeText}`;
+});
+
+const etaText = computed(() => {
+    if (isLiveRecording.value || !details.value || !liveStat.value?.startedAt) {
+        return "";
+    }
+    const { chunks, total_chunks, downloaded } = details.value;
+    if (!chunks || !total_chunks || chunks >= total_chunks) return "";
+    const elapsedSec = (Date.now() - liveStat.value.startedAt) / 1000;
+    if (elapsedSec < 2) return "";
+    const deltaBytes = downloaded - (liveStat.value.initialDownloaded ?? 0);
+    if (deltaBytes <= 0) return "";
+    const avgBytesPerChunk = downloaded / chunks;
+    const remainingBytes = Math.max(0, (total_chunks - chunks) * avgBytesPerChunk);
+    const avgSpeed = deltaBytes / elapsedSec;
+    if (avgSpeed <= 0) return "";
+    const eta = formatDuration(remainingBytes / avgSpeed);
+    return eta ? `约 ${eta}` : "";
+});
+
+// 强制合并
 const forceMerge = throttle(
     async () => {
         await downloadingStore.forceMerge(props.id);
     },
     3000,
+    { leading: true, trailing: false },
+);
+
+// 停止直播录制并合并
+const stopLiveAndMerge = throttle(
+    async () => {
+        message.info("正在收尾当前分片并准备合并...");
+        await downloadingStore.stopLiveAndMerge(props.id);
+    },
+    2000,
     { leading: true, trailing: false },
 );
 
@@ -82,6 +155,27 @@ const continueTask = throttle(
     { leading: true, trailing: false },
 );
 
+// 刷新链接续传弹窗（应对带过期 Token 的 M3U8 地址）
+const showRefreshModal = ref(false);
+const refreshedUrl = ref("");
+const openRefreshModal = () => {
+    refreshedUrl.value = props.url || "";
+    showRefreshModal.value = true;
+};
+const confirmRefreshContinue = () => {
+    const targetUrl = refreshedUrl.value?.trim();
+    if (!targetUrl) {
+        message.warning("请输入有效的 M3U8 地址");
+        return;
+    }
+    showRefreshModal.value = false;
+    message.success("正在刷新播放列表并继续下载");
+    downloadingStore.continueDownload(props.id, {
+        url: targetUrl,
+        refreshPlaylist: true,
+    });
+};
+
 // 开始下载
 const startTask = throttle(
     () => {
@@ -103,7 +197,6 @@ const deleteTask = throttle(
 );
 
 // 删除已下载
-import { h, ref } from "vue";
 const modal = useModal();
 const deleteDownloaded = async () => {
     const isDeleteDownloadFile = settingStore.isDeleteDownloadFile;
@@ -128,8 +221,8 @@ const deleteDownloaded = async () => {
                 }),
             ]);
         },
-        onPositiveClick: () => {
-            downloadedStore.removeItem(props.id, deleteFileRef.value);
+        onPositiveClick: async () => {
+            await downloadedStore.removeItem(props.id, deleteFileRef.value);
             message.success("删除成功");
         },
     });
@@ -146,7 +239,15 @@ const deleteDownloaded = async () => {
         </div>
         <div class="info-wrap">
             <div class="item-top">
-                <div class="title text-ellipsis">{{ title }}</div>
+                <div class="title-wrap">
+                    <span class="title text-ellipsis">{{ title }}</span>
+                    <span
+                        v-if="!isMerged && status === 2 && isLiveRecording"
+                        class="live-badge"
+                    >
+                        ● 直播录制
+                    </span>
+                </div>
                 <div class="operation-wrap">
                     <!-- 显示删除 -->
                     <n-popconfirm
@@ -173,18 +274,28 @@ const deleteDownloaded = async () => {
                         @click="startTask"
                         >开始下载</span
                     >
-                    <!-- 已取消 / 下载失败：显示继续/重试下载和强制合并 -->
+                    <!-- 已取消 / 下载失败：显示继续/重试、刷新链接续传与强制合并 -->
                     <span
                         class="opera-btn"
                         v-if="!isMerged && (status === 0 || status === 401)"
                         @click="continueTask"
                         >{{ status === 401 ? "重试下载" : "继续下载" }}</span
                     >
+                    <span
+                        class="opera-btn"
+                        v-if="!isMerged && (status === 0 || status === 401)"
+                        @click="openRefreshModal"
+                        >刷新续传</span
+                    >
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
                         @positive-click="forceMerge"
-                        v-if="!isMerged && (status === 0 || status === 401) && progress > 0"
+                        v-if="
+                            !isMerged &&
+                            (status === 0 || status === 401) &&
+                            displayProgress > 0
+                        "
                     >
                         <template #trigger>
                             <span class="opera-btn">强制合并</span>
@@ -211,7 +322,18 @@ const deleteDownloaded = async () => {
                         @click="cancelTask"
                         >取消等待</span
                     >
-                    <!-- 下载中：显示取消按钮和强制合并 -->
+                    <!-- 下载中：直播显示停止并合并；点播显示强制合并与取消 -->
+                    <n-popconfirm
+                        positive-text="确认"
+                        negative-text="取消"
+                        @positive-click="stopLiveAndMerge"
+                        v-if="!isMerged && status === 2 && isLiveRecording"
+                    >
+                        <template #trigger>
+                            <span class="opera-btn">停止并合并</span>
+                        </template>
+                        将停止拉取直播新分片并立即合并已录制内容，是否继续？
+                    </n-popconfirm>
                     <span
                         class="opera-btn"
                         v-if="!isMerged && status === 2"
@@ -222,7 +344,12 @@ const deleteDownloaded = async () => {
                         positive-text="确认"
                         negative-text="取消"
                         @positive-click="forceMerge"
-                        v-if="!isMerged && status === 2 && progress > 0"
+                        v-if="
+                            !isMerged &&
+                            status === 2 &&
+                            !isLiveRecording &&
+                            displayProgress > 0
+                        "
                     >
                         <template #trigger>
                             <span class="opera-btn">强制合并</span>
@@ -240,16 +367,20 @@ const deleteDownloaded = async () => {
             </div>
             <div class="progress-wrap" v-if="!isMerged && status === 2">
                 <n-progress
-                    style="flex-grow: 1; min-width: 84%"
+                    style="flex: 1; min-width: 120px"
                     type="line"
                     :show-indicator="false"
-                    status="success"
-                    :percentage="progress"
+                    :status="isLiveRecording ? 'warning' : 'success'"
+                    :percentage="isLiveRecording ? 100 : displayProgress"
                     processing
                 />
-                <div class="progress-value">{{ progress }}%</div>
+                <div class="progress-value" v-if="!isLiveRecording">
+                    {{ displayProgress }}%
+                </div>
+                <div class="meta-text" v-if="chunkText">{{ chunkText }}</div>
+                <div class="meta-text eta" v-if="etaText">{{ etaText }}</div>
                 <div class="speed tail">
-                    {{ speed }}
+                    {{ displaySpeed }}
                 </div>
             </div>
             <div class="completed-warp" v-else>
@@ -271,18 +402,51 @@ const deleteDownloaded = async () => {
                             {{ status === 400 ? "合并失败" : "下载失败" }}
                         </div>
                     </template>
-                    <span>{{ errorMessage || (status === 400 ? "FFmpeg 合并失败，可尝试重新合并" : "下载过程中部分分片失败，可重试下载") }}</span>
+                    <span>{{
+                        errorMessage ||
+                        (status === 400
+                            ? "FFmpeg 合并失败，可尝试重新合并"
+                            : "下载过程中部分分片失败，可重试或刷新链接续传")
+                    }}</span>
                 </n-tooltip>
             </div>
         </div>
     </div>
+
+    <n-modal
+        v-model:show="showRefreshModal"
+        preset="dialog"
+        :show-icon="false"
+        title="刷新播放列表并续传"
+    >
+        <div style="margin-bottom: 8px; font-size: 12px; color: #666">
+            适用于链接中的签名/Token 已过期但已下载分片仍在本地的情况。留用原地址或粘贴新链接后，将重新拉取分片地址并跳过已完成分片：
+        </div>
+        <n-input
+            v-model:value="refreshedUrl"
+            type="textarea"
+            :rows="3"
+            placeholder="请输入最新的 M3U8 下载地址"
+        />
+        <template #action>
+            <n-button size="small" @click="showRefreshModal = false"
+                >取消</n-button
+            >
+            <n-button
+                size="small"
+                type="primary"
+                @click="confirmRefreshContinue"
+                >刷新并续传</n-button
+            >
+        </template>
+    </n-modal>
 </template>
 
 <style scoped lang="less">
 .text-ellipsis {
-    white-space: nowrap; /* 文字不换行 */
-    overflow: hidden; /* 隐藏超出部分 */
-    text-overflow: ellipsis; /* 超出部分显示省略号 */
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .item-ctr {
@@ -304,8 +468,23 @@ const deleteDownloaded = async () => {
             display: flex;
             padding-bottom: 10px;
             justify-content: space-between;
-            .title {
+            .title-wrap {
+                display: flex;
+                align-items: center;
+                gap: 8px;
                 width: 55%;
+                min-width: 0;
+                .title {
+                    min-width: 0;
+                }
+                .live-badge {
+                    flex-shrink: 0;
+                    font-size: 0.7rem;
+                    color: #d03050;
+                    background: rgba(208, 48, 80, 0.1);
+                    padding: 1px 6px;
+                    border-radius: 10px;
+                }
             }
             .operation-wrap:last-child {
                 margin-right: 20px;
@@ -333,13 +512,23 @@ const deleteDownloaded = async () => {
             width: 100%;
             display: flex;
             align-items: center;
-            justify-items: center;
-            font-size: 0.8rem;
+            gap: 8px;
+            font-size: 0.78rem;
             .progress-value {
-                padding: 0 10px;
+                min-width: 34px;
+                text-align: right;
+            }
+            .meta-text {
+                color: #666;
+                white-space: nowrap;
+                font-size: 0.74rem;
+            }
+            .eta {
+                color: #18a058;
             }
             .tail {
-                min-width: 80px;
+                min-width: 82px;
+                text-align: right;
                 white-space: nowrap;
             }
         }
@@ -347,12 +536,11 @@ const deleteDownloaded = async () => {
             width: 100%;
             display: flex;
             align-items: center;
-            justify-items: center;
             justify-content: space-between;
             .url-warp {
                 font-size: 0.8rem;
                 line-height: 1rem;
-                max-width: 90%;
+                max-width: 85%;
                 font-family: Arial, Helvetica, sans-serif !important;
             }
             .merge-status {

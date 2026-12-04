@@ -62,10 +62,13 @@ const handleDeleteSelected = () => {
                 }),
             ]);
         },
-        onPositiveClick: () => {
-            downloadedStore.selectedItems.forEach((id) => {
-                downloadedStore.removeItem(id, deleteFileRef.value);
-            });
+        onPositiveClick: async () => {
+            const ids = [...downloadedStore.selectedItems];
+            await Promise.all(
+                ids.map((id) =>
+                    downloadedStore.removeItem(id, deleteFileRef.value),
+                ),
+            );
             downloadedStore.clearSelectedItems();
             message.success("删除成功");
         },
@@ -75,26 +78,23 @@ const handleDeleteSelected = () => {
 import { getCurrentWindow } from "@tauri-apps/api/window";
 let unlisten = null; // 用于清理监听器
 
-// 窗口 resize 事件回调
-const handleWindowResized = async () => {
+// 窗口 resize 事件回调：根据窗口高度动态计算每页条数
+const updateAdaptivePageSize = async () => {
     const appWindow = getCurrentWindow();
-    const isMaximized = await appWindow.isMaximized();
+    const scaleFactor = await appWindow.scaleFactor();
+    const physicalSize = await appWindow.innerSize();
+    const logicalHeight = physicalSize.height / (scaleFactor || 1);
+    const adaptive = Math.max(4, Math.floor((logicalHeight - 230) / 88));
+    downloadedStore.setPageSize(adaptive);
+};
 
-    if (isMaximized) {
-        // 最大化时，增加分页大小以显示更多项
-        downloadedStore.pagination.pageSize = 12;
-    } else {
-        // 还原时，恢复默认大小
-        downloadedStore.pagination.pageSize = 5;
-    }
-
-    // 重置当前页
-    downloadedStore.pagination.currentPage = 1;
+const handleWindowResized = () => {
+    updateAdaptivePageSize();
 };
 
 onMounted(async () => {
+    await updateAdaptivePageSize();
     const appWindow = getCurrentWindow();
-    // 监听 resize 事件
     unlisten = await appWindow.onResized(handleWindowResized);
 });
 

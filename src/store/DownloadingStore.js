@@ -10,8 +10,12 @@ export const useDownloadingStore = defineStore("Downloading", {
    **/
 
   state: () => ({
-    items: [], // 下载项列表
+    items: [], // 下载项列表（持久化）
     selectedItems: [], // 选中的下载项ID列表
+
+    // 高频变化实时指标（不触发持久化，避免每秒全量写 localStorage）
+    // { [id]: { progress, speed, isLive, message, details, startedAt, initialBytes } }
+    liveStats: {},
 
     // 存储所有任务的监听器 { [taskId]: [listenFn1, listenFn2] }
     taskListeners: {},
@@ -24,7 +28,6 @@ export const useDownloadingStore = defineStore("Downloading", {
   }),
 
   getters: {
-    // 分页后的数据
     paginatedItems: (state) => {
       const start =
         (state.pagination.currentPage - 1) * state.pagination.pageSize;
@@ -32,7 +35,6 @@ export const useDownloadingStore = defineStore("Downloading", {
       return state.items.slice(start, end);
     },
 
-    // 总页数
     totalPages: (state) => {
       return Math.ceil(state.items.length / state.pagination.pageSize);
     },
@@ -46,12 +48,10 @@ export const useDownloadingStore = defineStore("Downloading", {
 
       const settingStore = useSettingStore();
       try {
-        // 如果正在下载，先取消
         if (item.status === 2) {
           await invoke("cancel_download", { id });
         }
 
-        // 设置一次性监听器接收 merge_video 事件
         const downloadedStore = useDownloadedStore();
         const unlisten = await listen("merge_video", (event) => {
           const data = event.payload;
@@ -64,7 +64,6 @@ export const useDownloadingStore = defineStore("Downloading", {
             return;
           }
           if (data.id === id && data.isMerged) {
-            // 发送通知 & 迁移数据到已下载列表
             if (settingStore.enableNotification) {
               const title = item?.title || "视频";
               invoke("send_notification_cmd", {
@@ -79,19 +78,22 @@ export const useDownloadingStore = defineStore("Downloading", {
               });
               downloadedStore.addItem(found);
               this.items = this.items.filter((i) => i.id !== id);
+              delete this.liveStats[id];
               this.cleanupTaskListeners(id);
               this.adjustCurrentPageAfterRemove();
             }
-            unlisten(); // 移除本次监听
+            unlisten();
           }
         });
 
-        this.updateItem(id, { status: 4 }); // 标记为合并中
+        this.updateItem(id, { status: 4 });
 
         await invoke("force_merge", {
           id,
           name: item.title,
-          outputDir: settingStore.downloadPath,
+          outputDir: item.downloadPath || settingStore.downloadPath,
+          outputFormat: item.outputFormat || settingStore.outputFormat || "mp4",
+          mergeConcurrency: settingStore.mergeCount || 2,
         });
       } catch (e) {
         console.error(`强制合并 ${id} 失败:`, e);
@@ -99,11 +101,27 @@ export const useDownloadingStore = defineStore("Downloading", {
         throw e;
       }
     },
-    // 在应用启动时调用，用于清理从持久化存储中加载的状态。
+
+    // 停止直播录制并自动进入合并
+    async stopLiveAndMerge(id) {
+      try {
+        await invoke("stop_live_download", { id });
+      } catch (e) {
+        console.error(`停止直播录制 ${id} 失败:`, e);
+        throw e;
+      }
+    },
+
+    // 在应用启动时调用，清理持久化加载的活跃状态
     init() {
+      this.liveStats = {};
       for (const item of this.items) {
-        // 将应用关闭前处于活跃态的任务重置：有已下载进度的置为暂停(0)，无进度的置为初始态(10)
-        if (item.status === 1 || item.status === 2 || item.status === 3 || item.status === 4) {
+        if (
+          item.status === 1 ||
+          item.status === 2 ||
+          item.status === 3 ||
+          item.status === 4
+        ) {
           item.status = item.progress > 0 ? 0 : 10;
         }
       }
@@ -112,12 +130,14 @@ export const useDownloadingStore = defineStore("Downloading", {
     setCurrentPage(page) {
       this.pagination.currentPage = Math.max(
         1,
-        Math.min(page, this.totalPages),
+        Math.min(page, this.totalPages || 1),
       );
     },
 
     setPageSize(size) {
-      this.pagination.pageSize = size;
+      const nextSize = Math.max(1, size);
+      if (this.pagination.pageSize === nextSize) return;
+      this.pagination.pageSize = nextSize;
       this.pagination.currentPage = 1;
       this.updatePaginationTotal();
     },
@@ -126,7 +146,6 @@ export const useDownloadingStore = defineStore("Downloading", {
       this.pagination.total = this.items.length;
     },
 
-    // 删除元素后调整页码
     adjustCurrentPageAfterRemove() {
       this.updatePaginationTotal();
       if (this.paginatedItems.length === 0 && this.pagination.currentPage > 1) {
@@ -134,7 +153,6 @@ export const useDownloadingStore = defineStore("Downloading", {
       }
     },
 
-    // 添加下载项
     addItem(item) {
       this.items.push(item);
       this.updatePaginationTotal();
@@ -151,13 +169,13 @@ export const useDownloadingStore = defineStore("Downloading", {
         id,
         title: (name || "").trim() || "未命名视频",
         progress: 0,
-        status: 10, // 10-初始化或新添加
+        status: 10,
         url: url.trim(),
         downloadPath: settingStore.downloadPath,
+        outputFormat: settingStore.outputFormat || "mp4",
         headers: {
-          // 深链场景无法交互填写请求头，默认带上常见 User-Agent
           "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
         },
       });
 
@@ -165,22 +183,16 @@ export const useDownloadingStore = defineStore("Downloading", {
       return id;
     },
 
-    // 通过 ID 获取下载项
     getItemById(id) {
       return this.items.find((item) => item.id === id) || null;
     },
 
-    // 检查最大下载数，如果达到最大并发数，设置为等待状态
     checkMaxDownloads(id) {
       const settingStore = useSettingStore();
-      // 获取当前活跃任务数
-      const activeCount = this.items.filter(
-        (item) => item.status === 2, // 2 表示下载中
-      ).length;
+      const activeCount = this.items.filter((item) => item.status === 2).length;
 
-      // 如果达到最大并发数，设置为等待状态
       if (activeCount >= settingStore.downloadCount) {
-        this.updateItem(id, { status: 1 }); // 1 表示等待中
+        this.updateItem(id, { status: 1 });
         return true;
       }
       return false;
@@ -191,10 +203,8 @@ export const useDownloadingStore = defineStore("Downloading", {
       const item = this.getItemById(id);
       if (!item) return;
 
-      // 清理该任务的所有事件监听器
       this.cleanupTaskListeners(id);
 
-      // 如果任务正在下载，调用后端取消
       if (item.status === 2) {
         try {
           await invoke("cancel_download", { id });
@@ -203,22 +213,38 @@ export const useDownloadingStore = defineStore("Downloading", {
         }
       }
 
-      // 更新状态为已取消
-      this.updateItem(id, { status: 0 }); // 0 表示已取消
+      const lastProgress = this.liveStats[id]?.progress;
+      const updates = { status: 0 };
+      if (typeof lastProgress === "number" && lastProgress > 0) {
+        updates.progress = lastProgress;
+      }
+      delete this.liveStats[id];
+      this.updateItem(id, updates);
 
-      // 如果任务之前是活跃的，尝试启动等待队列中的下一个任务
       await this.tryStartNextDownloads();
     },
 
-    // 继续下载（使用断点续传）
-    async continueDownload(id) {
-      // 如果达到最大并发数，设置为等待状态
-      if (this.checkMaxDownloads(id)) return;
+    // 继续下载（使用断点续传；可传入 refreshOptions 更新过期 URL/Token）
+    async continueDownload(id, refreshOptions = null) {
+      if (refreshOptions?.url) {
+        this.updateItem(id, {
+          url: refreshOptions.url.trim(),
+          selectedVideoUrl: null,
+          selectedAudioUrl: null,
+          selectedSubtitleUrl: null,
+        });
+      }
+      const useRefresh = Boolean(refreshOptions?.refreshPlaylist);
+      if (this.checkMaxDownloads(id)) {
+        if (useRefresh) {
+          this.updateItem(id, { pendingRefreshPlaylist: true });
+        }
+        return;
+      }
 
       const item = this.getItemById(id);
       if (item) {
-        // 直接调用 startDownload，后端会自动处理断点续传
-        await this.startDownload(id);
+        await this.startDownload(id, useRefresh);
       }
     },
 
@@ -229,19 +255,17 @@ export const useDownloadingStore = defineStore("Downloading", {
       const wasActive = item?.status === 2;
 
       try {
-        // outputDir 从 useSettingStore 中获取
         const settingStore = useSettingStore();
-
-        // delete_download 会删除临时目录和所有下载进度
         await invoke("delete_download", {
           id: id,
-          outputDir: settingStore.downloadPath,
+          outputDir: item.downloadPath || settingStore.downloadPath,
         });
       } catch (e) {
         console.error(`删除任务 ${id} 失败:`, e);
       }
 
       this.cleanupTaskListeners(id);
+      delete this.liveStats[id];
       this.items = this.items.filter((i) => i.id !== id);
       this.selectedItems = this.selectedItems.filter((i) => i !== id);
       this.adjustCurrentPageAfterRemove();
@@ -251,33 +275,28 @@ export const useDownloadingStore = defineStore("Downloading", {
       }
     },
 
-    // 全选
     selectAll() {
       this.selectedItems = this.items.map((item) => item.id);
     },
 
-    // 取消全选
     unselectAll() {
       this.selectedItems = [];
     },
 
-    // 添加或移除单个选项
     toggleItemSelection(id) {
       const index = this.selectedItems.indexOf(id);
       if (index === -1) {
-        this.selectedItems.push(id); // 如果未选中，则添加
+        this.selectedItems.push(id);
       } else {
-        this.selectedItems.splice(index, 1); // 如果已选中，则移除
+        this.selectedItems.splice(index, 1);
       }
     },
 
-    // 更新下载项
     updateItem(id, updates) {
       const item = this.items.find((item) => item.id === id);
       if (item) {
-        // 将 updates 中的属性添加或覆盖到 item 中
         Object.keys(updates).forEach((key) => {
-          item[key] = updates[key]; // 直接设置属性值，添加或覆盖
+          item[key] = updates[key];
         });
       }
     },
@@ -286,7 +305,6 @@ export const useDownloadingStore = defineStore("Downloading", {
       this.selectedItems = [];
     },
 
-    // 清理指定任务的监听器
     cleanupTaskListeners(taskId) {
       if (this.taskListeners[taskId]) {
         this.taskListeners[taskId].forEach((listen) => listen?.());
@@ -295,7 +313,7 @@ export const useDownloadingStore = defineStore("Downloading", {
     },
 
     // 启动新下载任务
-    async startDownload(taskId) {
+    async startDownload(taskId, refreshPlaylist = false) {
       const settingStore = useSettingStore();
       const downloadedStore = useDownloadedStore();
 
@@ -304,22 +322,32 @@ export const useDownloadingStore = defineStore("Downloading", {
         return;
       }
 
-      // 如果达到最大并发数，设置为等待状态
+      const effectiveRefresh =
+        refreshPlaylist || Boolean(currentItem.pendingRefreshPlaylist);
+
       if (this.checkMaxDownloads(taskId)) return;
 
-      // 清理已有监听器
       this.cleanupTaskListeners(taskId);
 
-      this.updateItem(taskId, { status: 2, errorMessage: "" });
+      this.liveStats[taskId] = {
+        progress: currentItem.progress || 0,
+        speed: "0.00 KB/s",
+        isLive: false,
+        details: null,
+        startedAt: null,
+        initialDownloaded: null,
+      };
+      this.updateItem(taskId, {
+        status: 2,
+        errorMessage: "",
+        pendingRefreshPlaylist: false,
+      });
 
-      // 创建事件监听器
       const [listenCreateDir, listenProgress, listenStartMerge, listenMerge] =
         await Promise.all([
-          // 创建临时目录监听
           listen("create_temp_directory", (event) => {
             const data = event.payload;
             if (data.id === taskId && data.isCreatedTempDir) {
-              // 更新状态示例（需要你实际的状态管理逻辑）
               const item = this.items.find((item) => item.id === taskId);
               if (item) {
                 item.isCreatedTempDir = data.isCreatedTempDir;
@@ -327,32 +355,43 @@ export const useDownloadingStore = defineStore("Downloading", {
             }
           }),
 
-          // 下载进度监听
+          // 高频进度仅更新非持久化 liveStats，避免每秒写入 localStorage
           listen("download_progress", (event) => {
             const data = event.payload;
             if (data.id === taskId) {
-              const currentItem = this.getItemById(data.id);
-              if (currentItem && currentItem.status === 2) {
-                this.updateItem(data.id, { ...data });
+              const item = this.getItemById(data.id);
+              if (item && item.status === 2) {
+                const prev = this.liveStats[taskId] || {};
+                const downloadedNow = data.details?.downloaded ?? 0;
+                const startedAt = prev.startedAt ?? Date.now();
+                const initialDownloaded =
+                  prev.initialDownloaded ?? downloadedNow;
+
+                this.liveStats[taskId] = {
+                  progress: data.progress,
+                  speed: data.speed,
+                  isLive: Boolean(data.isLive),
+                  message: data.message,
+                  details: data.details,
+                  startedAt,
+                  initialDownloaded,
+                };
               }
             }
           }),
 
-          // 开始合并监听
           listen("start_merge_video", (event) => {
             const data = event.payload;
             if (data.id === taskId) {
-              this.updateItem(data.id, { status: 4 });
+              const lastProgress = this.liveStats[taskId]?.progress ?? 100;
+              this.updateItem(data.id, { status: 4, progress: lastProgress });
             }
-            // 开始合并，触发队列检查，继续下载下一个
             this.tryStartNextDownloads();
           }),
 
-          // 合并视频监听
           listen("merge_video", (event) => {
             const data = event.payload;
             if (data.id === taskId && !data.isMerged) {
-              // 合并失败
               const settingStore = useSettingStore();
               if (settingStore.enableNotification) {
                 const item = this.items.find((i) => i.id === taskId);
@@ -368,17 +407,16 @@ export const useDownloadingStore = defineStore("Downloading", {
                 status: 400,
                 errorMessage: data.message || "合并失败",
               });
+              delete this.liveStats[taskId];
               this.cleanupTaskListeners(taskId);
               this.tryStartNextDownloads();
               return;
             }
             if (data.id === taskId && data.isMerged) {
-              // 发送系统通知
               const settingStore = useSettingStore();
               if (settingStore.enableNotification) {
                 const item = this.items.find((i) => i.id === taskId);
                 const title = item?.title || "视频";
-                // 通过 Rust 后端发送系统通知
                 invoke("send_notification_cmd", {
                   title: "下载完成",
                   body: `${title} 已下载完成`,
@@ -387,14 +425,14 @@ export const useDownloadingStore = defineStore("Downloading", {
                 });
               }
 
-              // 迁移数据示例
               const item = this.items.find((i) => i.id === taskId);
               if (item) {
                 Object.keys(data).forEach((key) => {
-                  item[key] = data[key]; // 直接设置属性值，添加或覆盖
+                  item[key] = data[key];
                 });
                 downloadedStore.addItem(item);
                 this.items = this.items.filter((item) => item.id !== taskId);
+                delete this.liveStats[taskId];
                 this.cleanupTaskListeners(taskId);
                 this.adjustCurrentPageAfterRemove();
               }
@@ -402,7 +440,6 @@ export const useDownloadingStore = defineStore("Downloading", {
           }),
         ]);
 
-      // 存储监听器
       this.taskListeners[taskId] = [
         listenCreateDir,
         listenProgress,
@@ -417,7 +454,7 @@ export const useDownloadingStore = defineStore("Downloading", {
           id: item.id,
           url: item.url,
           name: item.title,
-          outputDir: item.downloadPath,
+          outputDir: item.downloadPath || settingStore.downloadPath,
           threadCount: settingStore.threadCount,
           autoRetry: settingStore.autoRetryDownload,
           headers: item.headers || {},
@@ -426,17 +463,31 @@ export const useDownloadingStore = defineStore("Downloading", {
           proxy: settingStore.proxyUrl || null,
           selectedVideoUrl: item.selectedVideoUrl || null,
           selectedAudioUrl: item.selectedAudioUrl || null,
+          selectedSubtitleUrl: item.selectedSubtitleUrl || null,
+          speedLimitKb: settingStore.speedLimitKb || 0,
+          outputFormat: item.outputFormat || settingStore.outputFormat || "mp4",
+          mergeConcurrency: settingStore.mergeCount || 2,
+          refreshPlaylist: effectiveRefresh,
         }).catch(async (err) => {
           this.cleanupTaskListeners(taskId);
           const current = this.getItemById(taskId);
-          if (!current) return;
+          if (!current) {
+            delete this.liveStats[taskId];
+            return;
+          }
 
-          // 如果当前已被标记为 400（合并失败），保留合并失败状态，否则标为 401（下载失败）
+          const lastProgress = this.liveStats[taskId]?.progress;
+          delete this.liveStats[taskId];
+
           const nextStatus = current.status === 400 ? 400 : 401;
-          this.updateItem(taskId, {
+          const updates = {
             status: nextStatus,
             errorMessage: String(err),
-          });
+          };
+          if (typeof lastProgress === "number" && lastProgress > 0) {
+            updates.progress = lastProgress;
+          }
+          this.updateItem(taskId, updates);
           await this.tryStartNextDownloads();
 
           const title = current.title || "视频";
@@ -459,22 +510,17 @@ export const useDownloadingStore = defineStore("Downloading", {
       }
     },
 
-    // 尝试启动等待中的任务
     async tryStartNextDownloads() {
       const settingStore = useSettingStore();
-
-      // 计算可用槽位
       const activeCount = this.items.filter((item) => item.status === 2).length;
       const availableSlots = settingStore.downloadCount - activeCount;
 
       if (availableSlots <= 0) return;
 
-      // 找到前 N 个等待中的任务
       const waitingTasks = this.items
         .filter((item) => item.status === 1)
         .slice(0, availableSlots);
 
-      // 启动这些任务
       for (const task of waitingTasks) {
         if (task.status === 1) {
           this.startDownload(task.id);
@@ -482,5 +528,8 @@ export const useDownloadingStore = defineStore("Downloading", {
       }
     },
   },
-  persist: true, // 启用持久化
+  // 仅持久化核心列表与分页配置，排除 liveStats / taskListeners
+  persist: {
+    pick: ["items", "pagination"],
+  },
 });
