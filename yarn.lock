@@ -87,6 +87,11 @@
   resolved "https://registry.npmmirror.com/@juggle/resize-observer/-/resize-observer-3.4.0.tgz"
   integrity sha512-dfLbk+PwWvFzSxwk3n5ySL0hfBog779o8h68wK/7/APo/7cgyWp5jcXockbxdk5kFRkbeXWm4Fbi9FrdN381sA==
 
+"@lucide/vue@^1.87.0":
+  version "1.87.0"
+  resolved "https://registry.yarnpkg.com/@lucide/vue/-/vue-1.87.0.tgz#a79a8be41db5c9b581cf3549dece94bc7d1d0751"
+  integrity sha512-eQZMGUzcm7fZE3Mto3t9q/pMA5/kYK1xF87SGXm6Po/RlY6FowyhrWN3kav/0V/jERe7dhARrXxHkQhCwRJkAQ==
+
 "@nuxt/kit@^3.14.1592":
   version "3.21.8"
   resolved "https://registry.npmjs.org/@nuxt/kit/-/kit-3.21.8.tgz"
