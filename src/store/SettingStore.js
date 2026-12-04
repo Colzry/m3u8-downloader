@@ -6,6 +6,7 @@ export const useSettingStore = defineStore("Setting", {
     downloadCount: 4, // 下载数
     threadCount: 16, // 线程数
     autoRetryDownload: false, // 一轮下载后仍有分片缺失时，是否自动重试整轮下载直到完成
+    proxyUrl: "", // 可选：HTTP/SOCKS5 代理地址（例如 http://127.0.0.1:7890）
     physicalCores: 1, // 物理核心数
     logicalCores: 4, // 逻辑核心数
     isDeleteDownloadFile: false, // 是否删除下载原文件

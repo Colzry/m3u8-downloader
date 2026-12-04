@@ -5,7 +5,8 @@ import MainWrapper from "@/views/Home/components/MainWrapper.vue";
 import DownloadItem from "@/views/Home/components/DownloadItem.vue";
 import { useMessage } from "naive-ui";
 import { openFolder } from "@/utils/fs.js";
-import { ref, reactive } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { ref, reactive, computed } from "vue";
 
 const message = useMessage();
 const showModal = ref(false);
@@ -17,7 +18,27 @@ const formData = reactive({
     downloadPath: "",
     batchText: "",
     headers: {},
+    customKey: "",
+    baseUrl: "",
+    selectedVideoUrl: null,
+    selectedAudioUrl: null,
 });
+
+const probing = ref(false);
+const probeResult = ref(null);
+
+const resetFormData = () => {
+    formData.videoUrl = "";
+    formData.videoName = "";
+    formData.downloadPath = settingStore.downloadPath;
+    formData.batchText = "";
+    formData.headers = {};
+    formData.customKey = "";
+    formData.baseUrl = "";
+    formData.selectedVideoUrl = null;
+    formData.selectedAudioUrl = null;
+    probeResult.value = null;
+};
 
 // 处理自定义 Headers 的响应式数据
 const headerEntries = ref([{ key: "", value: "" }]);
@@ -51,9 +72,16 @@ const rules = {
         trigger: ["blur"],
         validator(rule, value) {
             const v = value?.trim();
-            if (!v) return new Error("请输入视频m3u8链接");
-            if (!/^https?:\/\//i.test(v))
-                return new Error("URL必须以http或https开头");
+            if (!v) return new Error("请输入视频 m3u8 链接或选择本地 m3u8 文件");
+            const isValidInput =
+                /^(https?:\/\/|data:|file:\/\/)/i.test(v) ||
+                v.startsWith("#EXTM3U") ||
+                /^[a-zA-Z]:[\\/]/.test(v) ||
+                v.startsWith("/") ||
+                v.startsWith("\\\\");
+            if (!isValidInput) {
+                return new Error("支持 http(s)://、data:、#EXTM3U 文本或本地文件路径");
+            }
             return true;
         },
     },
@@ -153,16 +181,135 @@ const downloadMode = ref("single");
 // 打开「新建下载」弹窗（可传入深链预填数据）
 const openNewDownloadModal = (prefill = null) => {
     downloadMode.value = "single";
-    Object.keys(formData).forEach((key) => {
-        delete formData[key];
-    });
-    formData.downloadPath = settingStore.downloadPath;
+    resetFormData();
     resetHeaders(); // 统一重置headers
     if (prefill) {
         formData.videoUrl = prefill.url || "";
         formData.videoName = prefill.name || "";
     }
     showModal.value = true;
+};
+
+// 选择本地 M3U8 文件
+const selectLocalM3u8 = async () => {
+    const selected = await open({
+        directory: false,
+        multiple: false,
+        title: "选择本地 M3U8 文件",
+        filters: [
+            {
+                name: "M3U8 播放列表",
+                extensions: ["m3u8", "m3u", "txt"],
+            },
+        ],
+    });
+    if (selected) {
+        formData.videoUrl = selected;
+        probeResult.value = null;
+        formData.selectedVideoUrl = null;
+        formData.selectedAudioUrl = null;
+        if (!formData.videoName?.trim()) {
+            const fileName = selected.split(/[\\/]/).pop() || "";
+            formData.videoName = fileName.replace(/\.(m3u8|m3u|txt)$/i, "");
+        }
+    }
+};
+
+// 探测 Master Playlist 画质与音轨
+const handleProbeStream = async () => {
+    const url = formData.videoUrl?.trim();
+    if (!url) {
+        message.warning("请先输入或选择 M3U8 地址");
+        return;
+    }
+    updateHeadersObject();
+    probing.value = true;
+    probeResult.value = null;
+    formData.selectedVideoUrl = null;
+    formData.selectedAudioUrl = null;
+
+    try {
+        const res = await invoke("probe_m3u8", {
+            url,
+            headers: formData.headers || {},
+            baseUrl: formData.baseUrl?.trim() || null,
+            proxy: settingStore.proxyUrl?.trim() || null,
+        });
+        probeResult.value = res;
+        if (res.isMaster && res.variants?.length > 0) {
+            const best = res.variants[0];
+            formData.selectedVideoUrl = best.url;
+            // 自动匹配默认独立音轨
+            if (best.audioGroup && res.audioTracks?.length > 0) {
+                const groupTracks = res.audioTracks.filter(
+                    (a) => a.groupId === best.audioGroup,
+                );
+                const matched =
+                    groupTracks.find((a) => a.isDefault) ||
+                    groupTracks.find((a) => a.autoselect) ||
+                    groupTracks[0];
+                formData.selectedAudioUrl = matched ? matched.url : null;
+            }
+            message.success(`检测到 ${res.variants.length} 个画质选项`);
+        } else {
+            message.success(
+                `媒体流共 ${res.segmentCount ?? 0} 个分片${res.isLive ? "（提示：检测到直播/未完结流）" : ""}`,
+            );
+        }
+    } catch (e) {
+        message.error(`解析流失败: ${e}`);
+    } finally {
+        probing.value = false;
+    }
+};
+
+const variantOptions = computed(() => {
+    if (!probeResult.value?.variants) return [];
+    return probeResult.value.variants.map((v) => {
+        const mbps = (v.bandwidth / 1_000_000).toFixed(2);
+        const parts = [v.resolution || "未知分辨率", `${mbps} Mbps`];
+        if (v.frameRate) parts.push(`${v.frameRate}fps`);
+        if (v.codecs) parts.push(v.codecs);
+        return {
+            label: parts.join(" · "),
+            value: v.url,
+        };
+    });
+});
+
+const audioTrackOptions = computed(() => {
+    const tracks = probeResult.value?.audioTracks || [];
+    if (tracks.length === 0) return [];
+    const list = tracks.map((a) => ({
+        label: `${a.name}${a.language ? ` (${a.language})` : ""}${a.isDefault ? " [默认]" : ""}`,
+        value: a.url,
+    }));
+    list.push({ label: "不单独下载音轨（仅视频/使用内嵌音频）", value: "" });
+    return list;
+});
+
+const onVideoUrlChange = () => {
+    probeResult.value = null;
+    formData.selectedVideoUrl = null;
+    formData.selectedAudioUrl = null;
+};
+
+const onVariantChange = (videoUrl) => {
+    formData.selectedVideoUrl = videoUrl;
+    if (!probeResult.value?.variants || !probeResult.value?.audioTracks?.length) {
+        return;
+    }
+    const chosen = probeResult.value.variants.find((v) => v.url === videoUrl);
+    if (chosen?.audioGroup) {
+        const groupTracks = probeResult.value.audioTracks.filter(
+            (a) => a.groupId === chosen.audioGroup,
+        );
+        const matched =
+            groupTracks.find((a) => a.isDefault) ||
+            groupTracks.find((a) => a.autoselect) ||
+            groupTracks[0];
+        formData.selectedAudioUrl = matched ? matched.url : null;
+    }
 };
 
 // 消费深链队列：预填「新建下载」界面，等待用户手动确认后再下载
@@ -191,9 +338,7 @@ const clickNewDownload = () => {
 
 // 取消创建下载
 const cancelAddDownloadHandle = () => {
-    Object.keys(formData).forEach((key) => {
-        delete formData[key];
-    });
+    resetFormData();
     showModal.value = false;
 };
 
@@ -207,24 +352,30 @@ const addToListHandle = (item) => {
         status: 10,
         url: item.videoUrl.trim(),
         downloadPath: formData.downloadPath,
-        headers: formData.headers,
+        headers: { ...(formData.headers || {}) },
+        customKey: formData.customKey?.trim() || null,
+        baseUrl: formData.baseUrl?.trim() || null,
+        selectedVideoUrl: item.selectedVideoUrl || null,
+        selectedAudioUrl: item.selectedAudioUrl || null,
     });
     return id; // 成功返回 ID
 };
 
 const join_loading = ref(false);
 // 创建下载-加入列表回调
-const handleAddClick = () => {
+const handleAddClick = async () => {
     if (!d_loading.value) {
         join_loading.value = true;
     }
     updateHeadersObject();
     if (downloadMode.value === "single") {
         try {
-            formRef.value?.validate();
+            await formRef.value?.validate();
             addToListHandle({
                 videoName: formData.videoName,
                 videoUrl: formData.videoUrl,
+                selectedVideoUrl: formData.selectedVideoUrl,
+                selectedAudioUrl: formData.selectedAudioUrl,
             });
             message.success("添加成功");
             join_loading.value = false;
@@ -251,15 +402,17 @@ const handleAddClick = () => {
 
 const d_loading = ref(false);
 // 创建下载-立即下载回调
-const handleNowClick = () => {
+const handleNowClick = async () => {
     d_loading.value = true;
     updateHeadersObject();
     if (downloadMode.value === "single") {
         try {
-            formRef.value?.validate();
+            await formRef.value?.validate();
             const id = addToListHandle({
                 videoName: formData.videoName,
                 videoUrl: formData.videoUrl,
+                selectedVideoUrl: formData.selectedVideoUrl,
+                selectedAudioUrl: formData.selectedAudioUrl,
             });
             downloadingStore.startDownload(id).then();
             message.success("开始下载");
@@ -431,14 +584,9 @@ const parseBatch = (batchText) => {
         const url = lines[i];
         const name = lines[i + 1];
 
-        // URL 校验
-        if (!/^https?:\/\//i.test(url)) {
-            throw new Error(`第 ${i + 1} 行不是有效的 URL:\n${url}`);
-        }
-
-        // 如果希望强制 m3u8 可以开这个判断（目前仅提示）：
-        if (!url.includes(".m3u8")) {
-            throw new Error(`URL 第 ${i + 1} 行不是 m3u8 文件：${url}`);
+        // URL 校验（支持 http(s)://、data: 与 file://，不再强制要求包含 .m3u8）
+        if (!/^(https?:\/\/|data:|file:\/\/)/i.test(url)) {
+            throw new Error(`第 ${i + 1} 行不是有效的 URL (需 http/https/data/file 开头):\n${url}`);
         }
 
         // 名称校验
@@ -553,6 +701,7 @@ onUnmounted(() => {
                     :status="item.status"
                     :url="item.url"
                     :speed="item.speed"
+                    :error-message="item.errorMessage"
                     :selected="isItemSelected(item.id)"
                     @select="handleSelectItem"
                 />
@@ -590,11 +739,56 @@ onUnmounted(() => {
                     :rules="rules"
                 >
                     <n-form-item label="视频链接" path="videoUrl">
-                        <n-input
-                            v-model:value="formData.videoUrl"
-                            placeholder="请输入视频 m3u8 链接"
+                        <div style="display: flex; gap: 6px; width: 100%; align-items: center">
+                            <n-input
+                                v-model:value="formData.videoUrl"
+                                placeholder="支持 http(s)://、data:、#EXTM3U 文本或本地文件路径"
+                                @update:value="onVideoUrlChange"
+                            />
+                            <n-button size="small" @click="selectLocalM3u8">
+                                本地文件
+                            </n-button>
+                            <n-button
+                                size="small"
+                                type="info"
+                                ghost
+                                :loading="probing"
+                                @click="handleProbeStream"
+                            >
+                                解析流
+                            </n-button>
+                        </div>
+                    </n-form-item>
+                    <n-form-item
+                        v-if="probeResult?.isMaster && variantOptions.length > 0"
+                        label="选择画质"
+                    >
+                        <n-select
+                            :value="formData.selectedVideoUrl"
+                            :options="variantOptions"
+                            placeholder="默认最高画质"
+                            @update:value="onVariantChange"
                         />
                     </n-form-item>
+                    <n-form-item
+                        v-if="probeResult?.isMaster && audioTrackOptions.length > 0"
+                        label="选择音轨"
+                    >
+                        <n-select
+                            v-model:value="formData.selectedAudioUrl"
+                            :options="audioTrackOptions"
+                            placeholder="自动匹配对应音轨"
+                        />
+                    </n-form-item>
+                    <div
+                        v-if="probeResult && !probeResult.isMaster"
+                        style="margin: -8px 0 12px 80px; font-size: 12px; color: #18a058"
+                    >
+                        媒体流已就绪：共 {{ probeResult.segmentCount ?? 0 }} 个分片
+                        <span v-if="probeResult.isLive" style="color: #f0a020">
+                            （检测到无 #EXT-X-ENDLIST，可能为直播/未完结流）
+                        </span>
+                    </div>
                     <n-form-item label="视频名称" path="videoName">
                         <n-input
                             v-model:value="formData.videoName"
@@ -637,6 +831,26 @@ https://example.com/b.m3u8
         <!-- ================== 高级设置 ================== -->
         <n-collapse>
             <n-collapse-item title="高级设置" name="advanced">
+                <div style="margin-bottom: 12px">
+                    <div style="margin-bottom: 8px; display: flex; align-items: center; gap: 8px">
+                        <span style="width: 85px; color: #666; font-size: 12px; flex-shrink: 0">自定义密钥</span>
+                        <n-input
+                            size="small"
+                            clearable
+                            v-model:value="formData.customKey"
+                            placeholder="可选：AES-128 密钥（32位Hex / Base64 / data:URI）"
+                        />
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px">
+                        <span style="width: 85px; color: #666; font-size: 12px; flex-shrink: 0">基准 URL</span>
+                        <n-input
+                            size="small"
+                            clearable
+                            v-model:value="formData.baseUrl"
+                            placeholder="可选：用于解析离线/Data URI M3U8 中的相对路径"
+                        />
+                    </div>
+                </div>
                 <div>
                     <div
                         style="

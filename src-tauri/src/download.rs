@@ -1,43 +1,80 @@
-//! M3U8 分片下载模块，支持AES-128加密流媒体解密与 #EXT-X-MAP (fMP4) 初始化头
-//! - 多线程并发下载
-//! - 断点续传
-//! - 自定请求头
-//! - 支持任意伪装后缀（如 .pdf/.png 等）及伪装头自动剥离
-//! - 支持 Data URI (Base64) 离线 M3U8 与自定义密钥
+//! M3U8 分片下载模块，支持：
+//! - 标准 MPEG-TS 与 #EXT-X-MAP (fMP4) 初始化头
+//! - #EXT-X-BYTERANGE 字节范围分片与初始化头
+//! - Master Playlist 多码率与 #EXT-X-MEDIA (音视频分离流) 解析与探测
+//! - #EXT-X-DISCONTINUITY 分组标记
+//! - AES-128 加密流媒体解密与 DRM 识别提示
+//! - 多线程并发下载、断点续传、未加密流式落盘
+//! - 自定义请求头、HTTP/SOCKS5 代理、Cookie 保持、Gzip/Brotli 自动解压
+//! - Data URI (Base64)、离线 #EXTM3U 文本、本地 .m3u8 文件与任意伪装头自动剥离
 
 #![allow(deprecated)]
 use crate::download_monitor::{run_monitor_task, DownloadMetrics};
-use crate::merge::{merge_files, MergeItem};
+use crate::merge::{merge_files, MergeItem, MergeTrack};
 use aes::Aes128;
 use anyhow::{anyhow, Result};
 use cbc::Decryptor;
 use cipher::generic_array::GenericArray;
 use cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
-use reqwest::header::{HeaderName, HeaderValue};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{HeaderName, HeaderValue, RANGE};
+use reqwest::{Client, Proxy, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle, Url};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     sync::{Mutex, Semaphore},
 };
 
 /// 加密信息结构体
 /// 用于存储解密分片/初始化头所需的密钥信息
 #[derive(Clone, Serialize, Deserialize)]
-struct EncryptionInfo {
+pub struct EncryptionInfo {
     key: Vec<u8>,        // AES-128加密密钥（16字节）
     iv: Option<Vec<u8>>, // 初始化向量（16字节），None时使用分片媒体序列号作为IV
 }
 
+/// Master Playlist 中的视频变体信息（供前端画质选择）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoVariantInfo {
+    pub url: String,
+    pub bandwidth: u64,
+    pub resolution: Option<String>,
+    pub codecs: Option<String>,
+    pub frame_rate: Option<String>,
+    pub audio_group: Option<String>,
+}
+
+/// Master Playlist 中的独立音轨信息（`#EXT-X-MEDIA:TYPE=AUDIO`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackInfo {
+    pub group_id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub is_default: bool,
+    pub autoselect: bool,
+    pub url: String,
+}
+
+/// M3U8 探测结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct M3u8ProbeResult {
+    pub is_master: bool,
+    pub variants: Vec<VideoVariantInfo>,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub segment_count: Option<usize>,
+    pub is_live: bool,
+}
+
 /// 十六进制字符串转字节向量
-/// 示例：hex_to_bytes("0011ff") -> Ok(vec![0x00, 0x11, 0xff])
 fn hex_to_bytes(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     if s.len() % 2 != 0 {
@@ -51,7 +88,7 @@ fn hex_to_bytes(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// 内置轻量级 Base64 解码函数（免除外部 crate 依赖）
+/// 内置轻量级 Base64 解码函数
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() {
@@ -85,7 +122,6 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
 }
 
 /// 解析 Data URI，提取解码后的二进制内容
-/// 支持如: data:application/octet-stream;base64,I0VYVE0z...
 fn parse_data_uri(uri: &str) -> Result<Vec<u8>> {
     let without_scheme = uri
         .strip_prefix("data:")
@@ -142,15 +178,10 @@ fn parse_raw_key(raw: &str) -> Result<Vec<u8>> {
     ))
 }
 
-/// 解析M3U8的EXT-X-KEY标签（支持带引号且内部含逗号的 URI）
-/// 返回元组：(加密方法, 密钥URI, IV值)
-fn parse_ext_x_key(line: &str) -> Result<(String, String, Option<String>)> {
-    let content = line.trim_start_matches("#EXT-X-KEY:").trim();
-    let mut method = String::new();
-    let mut uri = String::new();
-    let mut iv = None;
-
-    // 按引号外逗号安全分割键值对
+/// 统一解析 HLS 属性列表（安全处理引号内逗号，键名转大写）
+/// 示例: `METHOD=AES-128,URI="https://a/b,c.key",IV=0x1234`
+fn parse_attribute_list(content: &str) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -162,7 +193,9 @@ fn parse_ext_x_key(line: &str) -> Result<(String, String, Option<String>)> {
                 current.push(ch);
             }
             ',' if !in_quotes => {
-                parts.push(current.trim().to_string());
+                if !current.trim().is_empty() {
+                    parts.push(current.trim().to_string());
+                }
                 current.clear();
             }
             _ => current.push(ch),
@@ -174,67 +207,80 @@ fn parse_ext_x_key(line: &str) -> Result<(String, String, Option<String>)> {
 
     for part in parts {
         if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim();
-            let value = v.trim().trim_matches('"');
-            match key {
-                "METHOD" => method = value.to_string(),
-                "URI" => uri = value.to_string(),
-                "IV" => iv = Some(value.to_string()),
-                _ => {}
-            }
+            let key = k.trim().to_ascii_uppercase();
+            let value = v.trim().trim_matches('"').to_string();
+            attrs.insert(key, value);
         }
     }
-    Ok((method, uri, iv))
+    attrs
 }
 
-/// 解析 M3U8 的 #EXT-X-MAP 标签，提取 URI（支持带引号且内部含逗号的 URI）
-fn parse_ext_x_map_uri(line: &str) -> Result<String> {
-    let content = line.trim_start_matches("#EXT-X-MAP:").trim();
-    let mut current = String::new();
-    let mut in_quotes = false;
+/// 解析 `#EXT-X-BYTERANGE:<length>[@<offset>]`，返回闭区间 `(start, end)`
+fn parse_byterange(spec: &str, last_end: Option<u64>) -> Result<(u64, u64)> {
+    let spec = spec.trim();
+    let (len_str, offset_opt) = match spec.split_once('@') {
+        Some((l, o)) => (l.trim(), Some(o.trim())),
+        None => (spec, None),
+    };
 
-    for ch in content.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(ch);
-            }
-            ',' if !in_quotes => {
-                if let Some((k, v)) = current.trim().split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("URI") {
-                        return Ok(v.trim().trim_matches('"').to_string());
-                    }
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
+    let length: u64 = len_str
+        .parse()
+        .map_err(|e| anyhow!("无效的 BYTERANGE 长度 '{}': {}", spec, e))?;
+    if length == 0 {
+        return Err(anyhow!("BYTERANGE 长度不能为 0: {}", spec));
     }
 
-    if let Some((k, v)) = current.trim().split_once('=') {
-        if k.trim().eq_ignore_ascii_case("URI") {
-            return Ok(v.trim().trim_matches('"').to_string());
-        }
-    }
+    let start = if let Some(offset_str) = offset_opt {
+        offset_str
+            .parse::<u64>()
+            .map_err(|e| anyhow!("无效的 BYTERANGE 偏移量 '{}': {}", spec, e))?
+    } else {
+        last_end.map(|end| end + 1).unwrap_or(0)
+    };
 
-    Err(anyhow!("无法从 #EXT-X-MAP 中解析 URI: {}", line))
+    let end = start
+        .checked_add(length - 1)
+        .ok_or_else(|| anyhow!("BYTERANGE 溢出: {}", spec))?;
+
+    Ok((start, end))
 }
 
-/// 将相对URL解析为绝对URL
-/// - `base`: 当前M3U8文件的完整URL
-/// - `relative`: 可能是绝对URL、Data URI、以 / 开头的根路径、或相对路径
+/// 将相对 URL 解析为绝对 URL（优先使用 `tauri::Url::join` 规范化 `./`、`../` 等路径）
 fn resolve_url(base: &str, relative: &str) -> String {
     let relative = relative.trim();
     if relative.starts_with("http://")
         || relative.starts_with("https://")
         || relative.starts_with("data:")
+        || relative.starts_with("file://")
     {
-        relative.to_string()
-    } else if relative.starts_with("//") {
+        return relative.to_string();
+    }
+
+    if !base.is_empty() {
+        if let Ok(base_url) = Url::parse(base) {
+            if let Ok(joined) = base_url.join(relative) {
+                return joined.to_string();
+            }
+        } else {
+            // 若 base 本身是本地文件系统路径
+            let base_path = Path::new(base);
+            if base_path.exists() || base.contains('\\') || base.starts_with('/') {
+                if let Some(parent) = base_path.parent() {
+                    let joined = parent.join(relative);
+                    if let Ok(file_url) = Url::from_file_path(&joined) {
+                        return file_url.to_string();
+                    }
+                    return joined.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+
+    // 兜底字符串拼接
+    if relative.starts_with("//") {
         let scheme = base.split("://").next().unwrap_or("https");
         format!("{}:{}", scheme, relative)
     } else if relative.starts_with('/') {
-        // 绝对路径 - 相对于域名根目录
         if base.starts_with("http://") || base.starts_with("https://") {
             let origin = base.split('/').take(3).collect::<Vec<&str>>().join("/");
             format!("{}{}", origin, relative)
@@ -242,7 +288,6 @@ fn resolve_url(base: &str, relative: &str) -> String {
             relative.to_string()
         }
     } else {
-        // 相对路径 - 相对于M3U8文件所在目录
         let base_without_query = base.split('?').next().unwrap_or(base);
         let dir = base_without_query
             .rsplit_once('/')
@@ -278,16 +323,13 @@ fn find_ts_sync_offset(data: &[u8]) -> Option<usize> {
     if data.is_empty() {
         return None;
     }
-    // 标准 TS 包大小为 188 字节
     if data.len() < 188 {
         return if data[0] == 0x47 { Some(0) } else { None };
     }
 
-    // 限制最大扫描范围（前 8KB），足以跳过常见的 PNG/PDF/JPG 伪造头
     let max_search = data.len().saturating_sub(188).min(8192);
     for offset in 0..=max_search {
         if data[offset] == 0x47 && data[offset + 188] == 0x47 {
-            // 若数据足够长，验证第 3 个同步点以彻底排除巧合
             if offset + 376 < data.len() {
                 if data[offset + 376] == 0x47 {
                     return Some(offset);
@@ -300,13 +342,55 @@ fn find_ts_sync_offset(data: &[u8]) -> Option<usize> {
     None
 }
 
+/// 检验切片前导字节是否明显为 HTML/JSON 错误页，若非伪装 TS 则返回剥离偏移量
+fn inspect_segment_prefix(url: &str, data: &[u8], is_init: bool) -> Result<usize> {
+    if is_init {
+        if data.len() >= 4 && (data[0] == b'<' || data[0] == b'{' || data[0] == b'[') {
+            return Err(anyhow!("初始化头请求返回了 HTML/JSON 错误响应"));
+        }
+        return Ok(0);
+    }
+
+    match find_ts_sync_offset(data) {
+        Some(offset) => {
+            if offset > 0 {
+                log::debug!(
+                    "分片 [{}] 检测到 {} 字节头部伪装偏移，已自动剥离",
+                    url,
+                    offset
+                );
+            }
+            Ok(offset)
+        }
+        None => {
+            if data.len() >= 4 {
+                let first_byte = data[0];
+                if first_byte == b'<' {
+                    return Err(anyhow!("服务器返回了 HTML 内容而非媒体分片"));
+                }
+                if first_byte == b'{' || first_byte == b'[' {
+                    return Err(anyhow!("服务器返回了 JSON 内容而非媒体分片"));
+                }
+            }
+            log::debug!(
+                "分片 [{}] 未检测到标准 0x47 同步字节（可能是 fMP4 分片或特殊封装），按原样写入",
+                url
+            );
+            Ok(0)
+        }
+    }
+}
+
 /// 自定义下载选项
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     pub headers: HashMap<String, String>,
-    pub custom_key: Option<String>, // 可选：外部直接指定的 AES-128 密钥（支持 Base64 / Hex / Data URI）
-    pub base_url: Option<String>, // 可选：当 M3U8 为 Data URI / 本地文本时用于解析相对路径的基准 URL
-    pub auto_retry: bool, // 可选：一轮下载后仍有分片缺失时，是否自动重试整轮下载，直到全部完成
+    pub custom_key: Option<String>,
+    pub base_url: Option<String>,
+    pub auto_retry: bool,
+    pub proxy: Option<String>,
+    pub selected_video_url: Option<String>,
+    pub selected_audio_url: Option<String>,
 }
 
 impl DownloadOptions {
@@ -316,6 +400,9 @@ impl DownloadOptions {
             custom_key: None,
             base_url: None,
             auto_retry: false,
+            proxy: None,
+            selected_video_url: None,
+            selected_audio_url: None,
         }
     }
 }
@@ -383,6 +470,26 @@ fn extract_special_options(options: &DownloadOptions) -> (Option<String>, Option
     (custom_key, base_url)
 }
 
+/// 创建支持 Cookie 保持、连接池及可选代理的 HTTP Client
+fn build_http_client(concurrency: usize, proxy: Option<&str>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(concurrency.max(4))
+        .cookie_store(true);
+
+    if let Some(proxy_url) = proxy.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let parsed_proxy = Proxy::all(proxy_url)
+            .map_err(|e| anyhow!("无效的代理地址 '{}': {}", proxy_url, e))?;
+        builder = builder.proxy(parsed_proxy);
+        log::info!("已启用代理: {}", proxy_url);
+    }
+
+    builder
+        .build()
+        .map_err(|e| anyhow!("创建 HTTP Client 失败: {}", e))
+}
+
 /// 获取并验证 16 字节 AES-128 密钥
 async fn fetch_encryption_key(
     client: &Client,
@@ -390,18 +497,37 @@ async fn fetch_encryption_key(
     headers: &reqwest::header::HeaderMap,
     custom_key: Option<&str>,
 ) -> Result<Vec<u8>> {
-    // 1. 若用户显式指定了外部密钥，优先使用
     if let Some(raw_key) = custom_key {
         log::info!("使用外部自定义密钥进行解密");
         return parse_raw_key(raw_key);
     }
 
-    // 2. 若 M3U8 内部 URI 本身是 Data URI
     if key_url.starts_with("data:") {
         return parse_raw_key(key_url);
     }
 
-    // 3. 校验 URL 是否合法
+    // 支持本地 file:// 密钥文件
+    if key_url.starts_with("file://") {
+        if let Ok(u) = Url::parse(key_url) {
+            if let Ok(path) = u.to_file_path() {
+                let key_bytes = fs::read(&path).await?;
+                if key_bytes.len() == 16 {
+                    return Ok(key_bytes);
+                }
+                if let Ok(text) = std::str::from_utf8(&key_bytes) {
+                    if let Ok(parsed) = parse_raw_key(text) {
+                        return Ok(parsed);
+                    }
+                }
+                return Err(anyhow!(
+                    "本地密钥文件长度无效 ({} 字节): {}",
+                    key_bytes.len(),
+                    path.display()
+                ));
+            }
+        }
+    }
+
     if !(key_url.starts_with("http://") || key_url.starts_with("https://")) {
         return Err(anyhow!(
             "密钥地址是相对路径 ({}) 且无法推断主域名，请提供完整 M3U8 URL、base_url 或直接提供 custom_key",
@@ -409,7 +535,6 @@ async fn fetch_encryption_key(
         ));
     }
 
-    // 4. 发送 HTTP 请求获取密钥
     let resp = client.get(key_url).headers(headers.clone()).send().await?;
     if !resp.status().is_success() {
         return Err(anyhow!(
@@ -420,12 +545,10 @@ async fn fetch_encryption_key(
     }
     let key_bytes = resp.bytes().await?.to_vec();
 
-    // 标准 16 字节二进制密钥
     if key_bytes.len() == 16 {
         return Ok(key_bytes);
     }
 
-    // 兼容部分接口返回 Base64 或 Hex 文本格式的密钥
     if let Ok(text) = std::str::from_utf8(&key_bytes) {
         if let Ok(parsed) = parse_raw_key(text) {
             return Ok(parsed);
@@ -439,10 +562,55 @@ async fn fetch_encryption_key(
     ))
 }
 
-/// 下载单个媒体分片或初始化头（支持加密内容解密与 TS 伪装头剥离）
+/// AES-128-CBC 解密
+fn decrypt_aes128(
+    url: &str,
+    mut buf: Vec<u8>,
+    seq_num: u64,
+    enc: EncryptionInfo,
+) -> Result<Vec<u8>> {
+    let iv_vec = enc.iv.unwrap_or_else(|| {
+        let mut iv = vec![0u8; 16];
+        let seq_bytes = seq_num.to_be_bytes();
+        iv[8..16].copy_from_slice(&seq_bytes);
+        iv
+    });
+
+    if enc.key.len() != 16 || iv_vec.len() != 16 {
+        return Err(anyhow!(
+            "无效的 AES-128 密钥或 IV 长度 (key={}, iv={})",
+            enc.key.len(),
+            iv_vec.len()
+        ));
+    }
+
+    let key = GenericArray::from_slice(&enc.key);
+    let iv = GenericArray::from_slice(&iv_vec);
+
+    let rem = buf.len() % 16;
+    if rem != 0 && buf.len() > 16 {
+        log::debug!(
+            "分片 [{}] 密文长度 ({}) 非 16 字节对齐，尝试剥离前 {} 字节混淆头",
+            url,
+            buf.len(),
+            rem
+        );
+        buf.drain(..rem);
+    }
+
+    let decryptor = Decryptor::<Aes128>::new(key, iv);
+    let decrypted = decryptor
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|e| anyhow!("AES-128 解密失败: {:?}", e))?;
+
+    Ok(decrypted.to_vec())
+}
+
+/// 下载单个媒体分片或初始化头（支持 Range、本地 file://、解密、TS 伪装头剥离与未加密流式落盘）
 async fn download_file(
-    seq_num: u64, // 当前分片的 Media Sequence Number，用于计算默认 IV
-    is_init: bool, // 是否为 #EXT-X-MAP 初始化头文件
+    seq_num: u64,
+    is_init: bool,
+    byte_range: Option<(u64, u64)>,
     client: &Client,
     url: &str,
     output_path: &str,
@@ -451,7 +619,55 @@ async fn download_file(
     metrics: Arc<DownloadMetrics>,
     headers: &reqwest::header::HeaderMap,
 ) -> Result<DownloadResult> {
-    let request = client.get(url).headers(headers.clone());
+    // 1. 支持本地 file:// 分片（配合本地 .m3u8 播放列表）
+    if url.starts_with("file://") {
+        let parsed = Url::parse(url).map_err(|e| anyhow!("无效的本地分片 URI: {}", e))?;
+        let file_path = parsed
+            .to_file_path()
+            .map_err(|_| anyhow!("无法将 URI 转换为本地路径: {}", url))?;
+
+        let mut src = fs::File::open(&file_path).await?;
+        let buffer = if let Some((start, end)) = byte_range {
+            let expected_len = (end - start + 1) as usize;
+            src.seek(std::io::SeekFrom::Start(start)).await?;
+            let mut buf = vec![0u8; expected_len];
+            let mut read_total = 0usize;
+            while read_total < expected_len {
+                let n = src.read(&mut buf[read_total..]).await?;
+                if n == 0 {
+                    break;
+                }
+                read_total += n;
+            }
+            buf.truncate(read_total);
+            buf
+        } else {
+            let mut buf = Vec::new();
+            src.read_to_end(&mut buf).await?;
+            buf
+        };
+
+        if buffer.is_empty() {
+            return Ok(DownloadResult::Skipped(url.to_string()));
+        }
+        metrics.record_chunk(buffer.len()).await;
+
+        let data = if let Some(enc) = encryption {
+            decrypt_aes128(url, buffer, seq_num, enc)?
+        } else {
+            buffer
+        };
+        let offset = inspect_segment_prefix(url, &data, is_init)?;
+        let mut out = fs::File::create(output_path).await?;
+        out.write_all(&data[offset..]).await?;
+        return Ok(DownloadResult::Success(output_path.to_string()));
+    }
+
+    // 2. HTTP(S) 请求
+    let mut request = client.get(url).headers(headers.clone());
+    if let Some((start, end)) = byte_range {
+        request = request.header(RANGE, format!("bytes={}-{}", start, end));
+    }
 
     let mut response = request.send().await?;
     let status = response.status();
@@ -463,7 +679,7 @@ async fn download_file(
         ));
     }
 
-    // 检查是否 HTML/XML 错误页（基于 Content-Type 头，注意不要拦截 application/pdf 或 image/* 伪装头）
+    // 防止服务端返回 HTML/XML 错误页（注意不拦截 application/pdf、image/* 等伪装类型）
     let content_type = response
         .headers()
         .get("Content-Type")
@@ -472,18 +688,116 @@ async fn download_file(
         .to_lowercase();
 
     if content_type.starts_with("text/html") || content_type.contains("xml") {
-        log::warn!(
-            "[{}] Content-Type 为 HTML/XML ({}), 视为网络错误以便重试",
-            url,
-            content_type
-        );
         return Err(anyhow!(
             "服务器返回了 HTML/XML 内容而非媒体分片，Content-Type: {}",
             content_type
         ));
     }
 
+    // 如果请求了 ByteRange，但服务器忽略 Range 返回了 200 OK，则需要在本地做流式窗口裁剪
+    let manual_slice_window = if status == StatusCode::OK {
+        byte_range
+    } else {
+        None
+    };
+
+    // 情况 A：未加密分片，前 8KB+377B 探针检测通过后直接流式写盘，避免超大单分片占用过多内存
+    if encryption.is_none() {
+        const PROBE_LIMIT: usize = 8192 + 377;
+        let mut probe_buf: Vec<u8> = Vec::with_capacity(PROBE_LIMIT.min(16384));
+        let mut out_file: Option<fs::File> = None;
+        let mut stream_pos: u64 = 0;
+        let mut total_written: usize = 0;
+
+        while let Some(chunk) = response.chunk().await? {
+            if cancelled.load(Ordering::Relaxed) {
+                drop(out_file);
+                fs::remove_file(output_path).await.ok();
+                return Ok(DownloadResult::Cancelled(url.to_string()));
+            }
+
+            let effective_slice: &[u8] = if let Some((start, end)) = manual_slice_window {
+                let chunk_start = stream_pos;
+                let chunk_end = stream_pos + chunk.len() as u64;
+                stream_pos = chunk_end;
+
+                let want_start = start;
+                let want_end_excl = end + 1;
+
+                if chunk_end <= want_start || chunk_start >= want_end_excl {
+                    &[]
+                } else {
+                    let s = (want_start.max(chunk_start) - chunk_start) as usize;
+                    let e = (want_end_excl.min(chunk_end) - chunk_start) as usize;
+                    &chunk[s..e]
+                }
+            } else {
+                &chunk
+            };
+
+            if effective_slice.is_empty() {
+                if let Some((_, end)) = manual_slice_window {
+                    if stream_pos > end {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            metrics.record_chunk(effective_slice.len()).await;
+
+            if let Some(ref mut file) = out_file {
+                file.write_all(effective_slice).await?;
+                total_written += effective_slice.len();
+            } else {
+                probe_buf.extend_from_slice(effective_slice);
+                if probe_buf.len() >= PROBE_LIMIT {
+                    let offset = match inspect_segment_prefix(url, &probe_buf, is_init) {
+                        Ok(off) => off,
+                        Err(e) => {
+                            fs::remove_file(output_path).await.ok();
+                            return Err(e);
+                        }
+                    };
+                    let mut file = fs::File::create(output_path).await?;
+                    file.write_all(&probe_buf[offset..]).await?;
+                    total_written += probe_buf.len() - offset;
+                    probe_buf.clear();
+                    probe_buf.shrink_to_fit();
+                    out_file = Some(file);
+                }
+            }
+
+            if let Some((_, end)) = manual_slice_window {
+                if stream_pos > end {
+                    break;
+                }
+            }
+        }
+
+        if let Some(mut file) = out_file {
+            file.flush().await?;
+            return Ok(DownloadResult::Success(output_path.to_string()));
+        }
+
+        if probe_buf.is_empty() {
+            log::warn!("[{}] 返回空数据，标记为 Skipped", url);
+            return Ok(DownloadResult::Skipped(url.to_string()));
+        }
+
+        let offset = inspect_segment_prefix(url, &probe_buf, is_init)?;
+        let mut file = fs::File::create(output_path).await?;
+        file.write_all(&probe_buf[offset..]).await?;
+        file.flush().await?;
+        if total_written == 0 && probe_buf.len() <= offset {
+            return Ok(DownloadResult::Skipped(url.to_string()));
+        }
+        return Ok(DownloadResult::Success(output_path.to_string()));
+    }
+
+    // 情况 B：AES-128 加密分片，需读取完整密文做 CBC + PKCS7 解密
     let mut buffer = Vec::new();
+    let mut stream_pos: u64 = 0;
 
     while let Some(chunk) = response.chunk().await? {
         if cancelled.load(Ordering::Relaxed) {
@@ -491,9 +805,35 @@ async fn download_file(
             return Ok(DownloadResult::Cancelled(url.to_string()));
         }
 
-        let chunk_len = chunk.len();
-        buffer.extend_from_slice(&chunk);
-        metrics.record_chunk(chunk_len).await;
+        let effective_slice: &[u8] = if let Some((start, end)) = manual_slice_window {
+            let chunk_start = stream_pos;
+            let chunk_end = stream_pos + chunk.len() as u64;
+            stream_pos = chunk_end;
+
+            let want_start = start;
+            let want_end_excl = end + 1;
+
+            if chunk_end <= want_start || chunk_start >= want_end_excl {
+                &[]
+            } else {
+                let s = (want_start.max(chunk_start) - chunk_start) as usize;
+                let e = (want_end_excl.min(chunk_end) - chunk_start) as usize;
+                &chunk[s..e]
+            }
+        } else {
+            &chunk
+        };
+
+        if !effective_slice.is_empty() {
+            buffer.extend_from_slice(effective_slice);
+            metrics.record_chunk(effective_slice.len()).await;
+        }
+
+        if let Some((_, end)) = manual_slice_window {
+            if stream_pos > end {
+                break;
+            }
+        }
     }
 
     if buffer.is_empty() {
@@ -501,104 +841,33 @@ async fn download_file(
         return Ok(DownloadResult::Skipped(url.to_string()));
     }
 
-    // AES-128 解密处理
-    let data: Vec<u8> = if let Some(enc) = encryption {
-        let iv_vec = enc.iv.unwrap_or_else(|| {
-            let mut iv = vec![0u8; 16];
-            let seq_bytes = seq_num.to_be_bytes();
-            iv[8..16].copy_from_slice(&seq_bytes);
-            iv
-        });
-
-        if enc.key.len() != 16 || iv_vec.len() != 16 {
-            return Err(anyhow!(
-                "无效的 AES-128 密钥或 IV 长度 (key={}, iv={})",
-                enc.key.len(),
-                iv_vec.len()
-            ));
-        }
-
-        let key = GenericArray::from_slice(&enc.key);
-        let iv = GenericArray::from_slice(&iv_vec);
-
-        let mut buf = buffer;
-        let rem = buf.len() % 16;
-        if rem != 0 && buf.len() > 16 {
-            log::debug!(
-                "分片 [{}] 密文长度 ({}) 非 16 字节对齐，尝试剥离前 {} 字节混淆头",
-                url,
-                buf.len(),
-                rem
-            );
-            buf.drain(..rem);
-        }
-
-        let decryptor = Decryptor::<Aes128>::new(key, iv);
-        let decrypted = decryptor
-            .decrypt_padded_mut::<Pkcs7>(&mut buf)
-            .map_err(|e| anyhow!("AES-128 解密失败: {:?}", e))?;
-
-        decrypted.to_vec()
-    } else {
-        buffer
-    };
-
-    // 初始化头文件（fMP4 init segment）不是 MPEG-TS（0x47），直接完整写入
-    if is_init {
-        if data.len() >= 4 && (data[0] == b'<' || data[0] == b'{' || data[0] == b'[') {
-            return Err(anyhow!("初始化头请求返回了 HTML/JSON 错误响应"));
-        }
-        let mut file = fs::File::create(output_path).await?;
-        file.write_all(&data).await?;
-        return Ok(DownloadResult::Success(output_path.to_string()));
-    }
-
-    // 普通分片：校验内容并自动剥离 TS 伪装文件头（如 %PDF- 或 PNG 头部）
-    let clean_slice = match find_ts_sync_offset(&data) {
-        Some(0) => &data[..],
-        Some(offset) => {
-            log::debug!(
-                "分片 [{}] 检测到 {} 字节头部伪装偏移，已自动剥离",
-                url,
-                offset
-            );
-            &data[offset..]
-        }
-        None => {
-            if data.len() >= 4 {
-                let first_byte = data[0];
-                if first_byte == b'<' {
-                    return Err(anyhow!("服务器返回了 HTML 内容而非媒体分片"));
-                }
-                if first_byte == b'{' || first_byte == b'[' {
-                    return Err(anyhow!("服务器返回了 JSON 内容而非媒体分片"));
-                }
-            }
-            log::warn!(
-                "分片 [{}] 解密后未检测到标准 0x47 同步字节（可能是 fMP4 分片或特殊封装），按原样写入",
-                url
-            );
-            &data[..]
-        }
-    };
+    let data = decrypt_aes128(url, buffer, seq_num, encryption.unwrap())?;
+    let offset = inspect_segment_prefix(url, &data, is_init)?;
 
     let mut file = fs::File::create(output_path).await?;
-    file.write_all(clean_slice).await?;
+    file.write_all(&data[offset..]).await?;
+    file.flush().await?;
     Ok(DownloadResult::Success(output_path.to_string()))
 }
 
 /// 分片与初始化头元数据（支持向后兼容的反序列化）
 #[derive(Serialize, Deserialize)]
-struct SegmentMetadata {
+pub struct SegmentMetadata {
     #[serde(default)]
-    seq_num: Option<u64>,
+    pub seq_num: Option<u64>,
     #[serde(default)]
-    is_init: bool,
+    pub is_init: bool,
     #[serde(default)]
-    init_path: Option<String>,
-    url: String,
-    local_path: String,
-    encryption: Option<EncryptionInfo>,
+    pub init_path: Option<String>,
+    pub url: String,
+    pub local_path: String,
+    pub encryption: Option<EncryptionInfo>,
+    #[serde(default)]
+    pub track: MergeTrack,
+    #[serde(default)]
+    pub byte_range: Option<(u64, u64)>,
+    #[serde(default)]
+    pub discontinuity_group: usize,
 }
 
 /// 内部下载任务项
@@ -610,8 +879,12 @@ struct DownloadItem {
     url: String,
     local_path: String,
     encryption: Option<EncryptionInfo>,
+    track: MergeTrack,
+    byte_range: Option<(u64, u64)>,
+    discontinuity_group: usize,
 }
 
+/// 校验 M3U8 响应头与 `#EXTM3U` 标识（自动剥离 UTF-8 BOM）
 async fn validate_m3u8_response(
     status: StatusCode,
     text: &str,
@@ -625,6 +898,8 @@ async fn validate_m3u8_response(
         });
     }
 
+    let clean_text = text.trim_start_matches('\u{FEFF}').trim_start();
+
     if let Some(ct) = content_type {
         let ct_lower = ct.to_lowercase();
         if !(ct_lower.contains("mpegurl")
@@ -634,20 +909,25 @@ async fn validate_m3u8_response(
             || ct_lower.contains("application/octet-stream")
             || ct_lower.contains("binary"))
         {
-            if !text.trim_start().starts_with("#EXTM3U") {
+            if !clean_text.starts_with("#EXTM3U") {
                 return Err(anyhow::anyhow!("Content-Type 不匹配 M3U8 文件：{}", ct));
             }
         }
     }
 
-    if !text.trim_start().starts_with("#EXTM3U") {
+    if !clean_text.starts_with("#EXTM3U") {
         return Err(anyhow::anyhow!("M3U8 内容无效：缺少 #EXTM3U 标识"));
     }
 
     Ok(())
 }
 
-/// 获取 M3U8 文本及解析基准 URL（支持 http/https、data: Base64、以及直接传入 #EXTM3U 文本）
+/// 剥离 UTF-8 BOM
+fn strip_utf8_bom(text: &str) -> String {
+    text.trim_start_matches('\u{FEFF}').to_string()
+}
+
+/// 获取 M3U8 文本及解析基准 URL（支持 http/https、data: Base64、#EXTM3U 原始文本、本地 .m3u8 文件或 file://）
 async fn fetch_m3u8_content(
     client: &Client,
     url: &str,
@@ -658,8 +938,9 @@ async fn fetch_m3u8_content(
 
     if trimmed.starts_with("data:") {
         let bytes = parse_data_uri(trimmed)?;
-        let text = String::from_utf8(bytes)
+        let raw_text = String::from_utf8(bytes)
             .map_err(|e| anyhow!("Data URI 解码后不是有效的 UTF-8 文本: {}", e))?;
+        let text = strip_utf8_bom(&raw_text);
         validate_m3u8_response(StatusCode::OK, &text, Some("application/x-mpegURL")).await?;
         let base = fallback_base_url
             .map(|s| s.to_string())
@@ -668,50 +949,525 @@ async fn fetch_m3u8_content(
         return Ok((text, base));
     }
 
-    if trimmed.starts_with("#EXTM3U") {
-        validate_m3u8_response(StatusCode::OK, trimmed, Some("application/x-mpegURL")).await?;
+    if strip_utf8_bom(trimmed).trim_start().starts_with("#EXTM3U") {
+        let text = strip_utf8_bom(trimmed);
+        validate_m3u8_response(StatusCode::OK, &text, Some("application/x-mpegURL")).await?;
         let base = fallback_base_url
             .map(|s| s.to_string())
-            .or_else(|| infer_origin_from_m3u8(trimmed))
+            .or_else(|| infer_origin_from_m3u8(&text))
             .unwrap_or_default();
-        return Ok((trimmed.to_string(), base));
+        return Ok((text, base));
+    }
+
+    // 支持本地文件 URI (`file://...`) 或本地磁盘路径
+    if trimmed.starts_with("file://")
+        || (!trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+            && Path::new(trimmed).exists())
+    {
+        let local_path = if trimmed.starts_with("file://") {
+            Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .ok_or_else(|| anyhow!("无法解析本地 M3U8 文件路径: {}", trimmed))?
+        } else {
+            Path::new(trimmed).to_path_buf()
+        };
+
+        let raw_text = fs::read_to_string(&local_path)
+            .await
+            .map_err(|e| anyhow!("读取本地 M3U8 文件失败 ({}): {}", local_path.display(), e))?;
+        let text = strip_utf8_bom(&raw_text);
+        validate_m3u8_response(StatusCode::OK, &text, Some("application/x-mpegURL")).await?;
+
+        let canonical = tokio::fs::canonicalize(&local_path)
+            .await
+            .unwrap_or(local_path);
+        let file_base = Url::from_file_path(&canonical)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| canonical.to_string_lossy().to_string());
+
+        let base = fallback_base_url
+            .map(|s| s.to_string())
+            .or_else(|| infer_origin_from_m3u8(&text))
+            .unwrap_or(file_base);
+
+        return Ok((text, base));
     }
 
     let request = client.get(trimmed).headers(headers.clone());
     let raw_response = request.send().await?;
     let status = raw_response.status();
+    let final_url = raw_response.url().to_string();
     let content_type = raw_response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let response_text = raw_response.text().await?;
+    let raw_text = raw_response.text().await?;
+    let response_text = strip_utf8_bom(&raw_text);
 
     validate_m3u8_response(status, &response_text, content_type.as_deref()).await?;
-    Ok((response_text, trimmed.to_string()))
+    Ok((response_text, final_url))
+}
+
+/// 解析 Master Playlist 中的视频变体与独立音轨
+fn parse_master_playlist(
+    text: &str,
+    base_url: &str,
+) -> (Vec<VideoVariantInfo>, Vec<AudioTrackInfo>) {
+    let mut variants = Vec::new();
+    let mut audio_tracks = Vec::new();
+
+    let mut pending_attrs: Option<HashMap<String, String>> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(content) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let attrs = parse_attribute_list(content);
+            let media_type = attrs.get("TYPE").map(|s| s.to_ascii_uppercase());
+            if media_type.as_deref() == Some("AUDIO") {
+                if let (Some(group_id), Some(uri)) = (attrs.get("GROUP-ID"), attrs.get("URI")) {
+                    if !uri.is_empty() {
+                        let name = attrs
+                            .get("NAME")
+                            .cloned()
+                            .unwrap_or_else(|| group_id.clone());
+                        let language = attrs.get("LANGUAGE").cloned();
+                        let is_default = attrs
+                            .get("DEFAULT")
+                            .map(|v| v.eq_ignore_ascii_case("YES"))
+                            .unwrap_or(false);
+                        let autoselect = attrs
+                            .get("AUTOSELECT")
+                            .map(|v| v.eq_ignore_ascii_case("YES"))
+                            .unwrap_or(false);
+                        audio_tracks.push(AudioTrackInfo {
+                            group_id: group_id.clone(),
+                            name,
+                            language,
+                            is_default,
+                            autoselect,
+                            url: resolve_url(base_url, uri),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(content) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending_attrs = Some(parse_attribute_list(content));
+            continue;
+        }
+
+        if !line.starts_with('#') {
+            if let Some(attrs) = pending_attrs.take() {
+                let bandwidth = attrs
+                    .get("BANDWIDTH")
+                    .or_else(|| attrs.get("AVERAGE-BANDWIDTH"))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1);
+                variants.push(VideoVariantInfo {
+                    url: resolve_url(base_url, line),
+                    bandwidth,
+                    resolution: attrs.get("RESOLUTION").cloned(),
+                    codecs: attrs.get("CODECS").cloned(),
+                    frame_rate: attrs.get("FRAME-RATE").cloned(),
+                    audio_group: attrs.get("AUDIO").cloned(),
+                });
+            }
+        }
+    }
+
+    // 按带宽从高到低排序，方便前端展示与默认取最高画质
+    variants.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+    (variants, audio_tracks)
+}
+
+/// 根据选定视频流关联的 `AUDIO` 组选择最匹配的独立音轨
+fn match_audio_track<'a>(
+    variant: &VideoVariantInfo,
+    audio_tracks: &'a [AudioTrackInfo],
+) -> Option<&'a AudioTrackInfo> {
+    let group = variant.audio_group.as_deref()?;
+    let candidates: Vec<&AudioTrackInfo> = audio_tracks
+        .iter()
+        .filter(|a| a.group_id == group)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|a| a.is_default)
+        .or_else(|| candidates.iter().copied().find(|a| a.autoselect))
+        .or_else(|| candidates.first().copied())
+}
+
+/// 探测 M3U8（供前端在新建下载时查询 Master Playlist 的分辨率与音轨列表）
+pub async fn probe_m3u8(
+    url: &str,
+    headers: HashMap<String, String>,
+    base_url: Option<String>,
+    proxy: Option<String>,
+) -> Result<M3u8ProbeResult> {
+    let client = build_http_client(4, proxy.as_deref())?;
+    let mut opts = DownloadOptions::new();
+    opts.headers = headers;
+    opts.base_url = base_url;
+    let (_, fallback_base) = extract_special_options(&opts);
+    let header_map = preprocess_headers(&opts.headers);
+
+    let (text, resolved_base) =
+        fetch_m3u8_content(&client, url, &header_map, fallback_base.as_deref()).await?;
+
+    let is_master = text
+        .lines()
+        .any(|l| l.trim().starts_with("#EXT-X-STREAM-INF"));
+
+    if is_master {
+        let (variants, audio_tracks) = parse_master_playlist(&text, &resolved_base);
+        return Ok(M3u8ProbeResult {
+            is_master: true,
+            variants,
+            audio_tracks,
+            segment_count: None,
+            is_live: false,
+        });
+    }
+
+    let seg_count = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .count();
+
+    let is_live = !text.lines().any(|l| l.trim().starts_with("#EXT-X-ENDLIST"));
+
+    Ok(M3u8ProbeResult {
+        is_master: false,
+        variants: Vec::new(),
+        audio_tracks: Vec::new(),
+        segment_count: Some(seg_count),
+        is_live,
+    })
+}
+
+/// 解析单个 Media Playlist（统一处理视频主轨与独立音频轨）
+async fn parse_media_playlist(
+    client: &Client,
+    playlist_text: &str,
+    parse_base_url: &str,
+    headers: &reqwest::header::HeaderMap,
+    custom_key: Option<&str>,
+    temp_dir: &str,
+    prefix: &str,
+    track: MergeTrack,
+    key_cache: &mut HashMap<String, Vec<u8>>,
+) -> Result<Vec<DownloadItem>> {
+    let mut items = Vec::new();
+    let mut current_encryption: Option<EncryptionInfo> = None;
+    let mut unsupported_encryption_err: Option<String> = None;
+    let mut current_init_path: Option<String> = None;
+    let mut init_key_to_local: HashMap<(String, Option<(u64, u64)>), String> = HashMap::new();
+    let mut media_sequence: u64 = 0;
+    let mut seg_index: usize = 0;
+    let mut init_index: usize = 0;
+    let mut discontinuity_group: usize = 0;
+    let mut expect_segment_url = false;
+    let mut pending_byte_range: Option<((u64, u64), bool)> = None;
+    let mut last_range_end_by_uri: HashMap<String, u64> = HashMap::new();
+    let mut last_global_range_end: Option<u64> = None;
+
+    for raw_line in playlist_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = seq_str.trim().parse::<u64>() {
+                media_sequence = seq;
+            }
+            continue;
+        }
+
+        if line.starts_with("#EXT-X-DISCONTINUITY") && !line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE") {
+            discontinuity_group += 1;
+            continue;
+        }
+
+        if let Some(content) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = parse_attribute_list(content);
+            let method = attrs
+                .get("METHOD")
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default();
+            let key_uri = attrs.get("URI").cloned().unwrap_or_default();
+            let iv_str = attrs.get("IV").cloned();
+            let key_format = attrs
+                .get("KEYFORMAT")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "identity".to_string());
+
+            if method == "NONE" {
+                current_encryption = None;
+                unsupported_encryption_err = None;
+            } else if method == "AES-128" && key_format == "identity" {
+                let key_url = resolve_url(parse_base_url, &key_uri);
+
+                let key = if let Some(cached) = key_cache.get(&key_url) {
+                    cached.clone()
+                } else {
+                    let fetched = fetch_encryption_key(
+                        client,
+                        &key_url,
+                        headers,
+                        custom_key,
+                    )
+                    .await?;
+                    key_cache.insert(key_url.clone(), fetched.clone());
+                    fetched
+                };
+
+                let iv = iv_str.as_ref().and_then(|iv_raw| {
+                    let hex = iv_raw
+                        .strip_prefix("0x")
+                        .or_else(|| iv_raw.strip_prefix("0X"))
+                        .unwrap_or(iv_raw);
+                    hex_to_bytes(hex).ok()
+                });
+
+                current_encryption = Some(EncryptionInfo { key, iv });
+                unsupported_encryption_err = None;
+            } else {
+                // 不急于立即报错：若同一分段同时声明了 DRM 与 identity 备选，后续标签可覆盖；
+                // 仅当真正使用到该加密分片时返回清晰报错
+                let drm_hint = if key_format != "identity" {
+                    format!("（DRM KEYFORMAT={}）", key_format)
+                } else {
+                    String::new()
+                };
+                unsupported_encryption_err = Some(format!(
+                    "暂不支持此加密方式: METHOD={}{}",
+                    method, drm_hint
+                ));
+            }
+            continue;
+        }
+
+        if let Some(content) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(err_msg) = &unsupported_encryption_err {
+                return Err(anyhow!("{}", err_msg));
+            }
+            let attrs = parse_attribute_list(content);
+            let map_uri = attrs
+                .get("URI")
+                .cloned()
+                .ok_or_else(|| anyhow!("无法从 #EXT-X-MAP 中解析 URI: {}", line))?;
+            let map_url = resolve_url(parse_base_url, &map_uri);
+            let map_range = match attrs.get("BYTERANGE") {
+                Some(br) => Some(parse_byterange(br, None)?),
+                None => None,
+            };
+
+            let cache_key = (map_url.clone(), map_range);
+            let init_local = if let Some(existing) = init_key_to_local.get(&cache_key) {
+                existing.clone()
+            } else {
+                let filename = format!("{}/{}init_{}.m4s", temp_dir, prefix, init_index);
+                init_index += 1;
+                init_key_to_local.insert(cache_key, filename.clone());
+                items.push(DownloadItem {
+                    seq_num: media_sequence,
+                    is_init: true,
+                    init_path: None,
+                    url: map_url,
+                    local_path: filename.clone(),
+                    encryption: current_encryption.clone(),
+                    track,
+                    byte_range: map_range,
+                    discontinuity_group,
+                });
+                filename
+            };
+
+            current_init_path = Some(init_local);
+            continue;
+        }
+
+        if let Some(range_spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            let has_explicit_offset = range_spec.contains('@');
+            let range = parse_byterange(range_spec, last_global_range_end)?;
+            pending_byte_range = Some((range, has_explicit_offset));
+            last_global_range_end = Some(range.1);
+            expect_segment_url = true;
+            continue;
+        }
+
+        if line.starts_with("#EXTINF:") {
+            expect_segment_url = true;
+            continue;
+        }
+
+        if !line.starts_with('#') {
+            let looks_like_segment = expect_segment_url
+                || pending_byte_range.is_some()
+                || line.contains(".ts")
+                || line.contains(".m4s")
+                || line.contains(".mp4")
+                || line.contains(".m4a")
+                || line.contains(".aac");
+
+            if looks_like_segment {
+                if let Some(err_msg) = &unsupported_encryption_err {
+                    return Err(anyhow!("{}", err_msg));
+                }
+
+                let seg_url = resolve_url(parse_base_url, line);
+
+                // 若未显式指定 @offset，按 HLS 规范从同一媒体 URI 的上一个子范围末尾接续
+                let final_range = if let Some(((start, end), has_explicit_offset)) = pending_byte_range.take() {
+                    let len = end - start + 1;
+                    let adjusted = if !has_explicit_offset {
+                        if let Some(&prev) = last_range_end_by_uri.get(&seg_url) {
+                            (prev + 1, prev + len)
+                        } else {
+                            (start, end)
+                        }
+                    } else {
+                        (start, end)
+                    };
+                    last_range_end_by_uri.insert(seg_url.clone(), adjusted.1);
+                    last_global_range_end = Some(adjusted.1);
+                    Some(adjusted)
+                } else {
+                    None
+                };
+
+                let filename = format!("{}/{}part_{}.ts", temp_dir, prefix, seg_index);
+                let seq_num = media_sequence + (seg_index as u64);
+                items.push(DownloadItem {
+                    seq_num,
+                    is_init: false,
+                    init_path: current_init_path.clone(),
+                    url: seg_url,
+                    local_path: filename,
+                    encryption: current_encryption.clone(),
+                    track,
+                    byte_range: final_range,
+                    discontinuity_group,
+                });
+                seg_index += 1;
+                expect_segment_url = false;
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+/// 跟踪 Master Playlist（最多递归 3 层），返回最终媒体播放列表及其可选独立音轨列表
+async fn resolve_master_playlists(
+    client: &Client,
+    initial_text: String,
+    initial_base_url: String,
+    headers: &reqwest::header::HeaderMap,
+    fallback_base_url: Option<&str>,
+    selected_video_url: Option<&str>,
+    selected_audio_url: Option<&str>,
+) -> Result<(String, String, Option<(String, String)>)> {
+    // 若前端已明确选择好子流 URL，直接拉取即可
+    if let Some(video_url) = selected_video_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (v_text, v_base) =
+            fetch_m3u8_content(client, video_url, headers, fallback_base_url).await?;
+        let audio_pair = if let Some(audio_url) =
+            selected_audio_url.map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            Some(fetch_m3u8_content(client, audio_url, headers, fallback_base_url).await?)
+        } else {
+            None
+        };
+        return Ok((v_text, v_base, audio_pair));
+    }
+
+    let mut current_text = initial_text;
+    let mut current_base = initial_base_url;
+    let mut chosen_audio_url: Option<String> = selected_audio_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    for depth in 0..3 {
+        if !current_text
+            .lines()
+            .any(|l| l.trim().starts_with("#EXT-X-STREAM-INF"))
+        {
+            break;
+        }
+
+        log::info!("检测到 Master Playlist（层级 {}），正在选择最高码率子流...", depth + 1);
+        let (variants, audio_tracks) = parse_master_playlist(&current_text, &current_base);
+        let best = variants
+            .first()
+            .ok_or_else(|| anyhow!("Master Playlist 中未找到有效的子流"))?;
+
+        if chosen_audio_url.is_none() {
+            if let Some(audio) = match_audio_track(best, &audio_tracks) {
+                log::info!(
+                    "检测到关联独立音轨 (group={}, name={}): {}",
+                    audio.group_id,
+                    audio.name,
+                    audio.url
+                );
+                chosen_audio_url = Some(audio.url.clone());
+            }
+        }
+
+        log::info!(
+            "已选择视频子流 (bandwidth={}, resolution={:?}): {}",
+            best.bandwidth,
+            best.resolution,
+            best.url
+        );
+
+        let (next_text, next_base) =
+            fetch_m3u8_content(client, &best.url, headers, fallback_base_url).await?;
+        current_text = next_text;
+        current_base = next_base;
+    }
+
+    let audio_pair = if let Some(audio_url) = chosen_audio_url {
+        Some(fetch_m3u8_content(client, &audio_url, headers, fallback_base_url).await?)
+    } else {
+        None
+    };
+
+    Ok((current_text, current_base, audio_pair))
 }
 
 /// M3U8下载主函数
 pub async fn download_m3u8(
-    id: String,                 // 下载任务唯一标识
-    url: &str,                  // M3U8文件URL（或 Data URI）
-    name: &str,                 // 输出文件名
-    temp_dir: &str,             // 临时文件下载目录
-    output_dir: &str,           // MP4视频输出目录
-    concurrency: usize,         // 并发线程数
-    cancelled: Arc<AtomicBool>, // 取消标志
-    app_handle: AppHandle,      // Tauri应用句柄
-    options: DownloadOptions,   // 下载选项（包含自定义headers、custom_key等）
+    id: String,
+    url: &str,
+    name: &str,
+    temp_dir: &str,
+    output_dir: &str,
+    concurrency: usize,
+    cancelled: Arc<AtomicBool>,
+    app_handle: AppHandle,
+    options: DownloadOptions,
 ) -> Result<()> {
     fs::create_dir_all(temp_dir).await?;
 
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(concurrency)
-        .build()
-        .map_err(|e| anyhow!("创建 HTTP Client 失败: {}", e))?;
-
+    let client = build_http_client(concurrency, options.proxy.as_deref())?;
     let (custom_key, fallback_base_url) = extract_special_options(&options);
     let headers = preprocess_headers(&options.headers);
     let auto_retry = options.auto_retry;
@@ -735,160 +1491,76 @@ pub async fn download_m3u8(
                 url: segment.url,
                 local_path: segment.local_path,
                 encryption: segment.encryption,
+                track: segment.track,
+                byte_range: segment.byte_range,
+                discontinuity_group: segment.discontinuity_group,
             });
         }
     } else {
-        let (initial_text, initial_base_url) =
-            fetch_m3u8_content(&client, url, &headers, fallback_base_url.as_deref()).await?;
-
-        let (response_text, parse_base_url) = if initial_text
-            .lines()
-            .any(|l| l.trim().starts_with("#EXT-X-STREAM-INF"))
+        let (video_text, video_base_url, audio_opt) = if options
+            .selected_video_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
         {
-            log::info!("检测到 Master Playlist，正在选择最高码率子流...");
-            let mut best_bandwidth = 0u64;
-            let mut best_url = String::new();
-            let mut pending_bandwidth = 0u64;
-            let mut expect_sub_stream = false;
-
-            for line in initial_text.lines() {
-                let line = line.trim();
-                if line.starts_with("#EXT-X-STREAM-INF") {
-                    pending_bandwidth = line
-                        .split(',')
-                        .find(|p| p.trim().starts_with("BANDWIDTH="))
-                        .and_then(|p| p.trim().strip_prefix("BANDWIDTH="))
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(1);
-                    expect_sub_stream = true;
-                } else if !line.is_empty() && !line.starts_with('#') && expect_sub_stream {
-                    if pending_bandwidth >= best_bandwidth {
-                        best_bandwidth = pending_bandwidth;
-                        best_url = line.to_string();
-                    }
-                    pending_bandwidth = 0;
-                    expect_sub_stream = false;
-                }
-            }
-
-            if best_url.is_empty() {
-                return Err(anyhow!("Master Playlist 中未找到有效的子流"));
-            }
-
-            let sub_url = resolve_url(&initial_base_url, &best_url);
-            log::info!("已选择子流 (bandwidth={}): {}", best_bandwidth, sub_url);
-
-            fetch_m3u8_content(&client, &sub_url, &headers, fallback_base_url.as_deref()).await?
+            resolve_master_playlists(
+                &client,
+                String::new(),
+                String::new(),
+                &headers,
+                fallback_base_url.as_deref(),
+                options.selected_video_url.as_deref(),
+                options.selected_audio_url.as_deref(),
+            )
+            .await?
         } else {
-            (initial_text, initial_base_url)
+            let (initial_text, initial_base_url) =
+                fetch_m3u8_content(&client, url, &headers, fallback_base_url.as_deref()).await?;
+
+            resolve_master_playlists(
+                &client,
+                initial_text,
+                initial_base_url,
+                &headers,
+                fallback_base_url.as_deref(),
+                None,
+                options.selected_audio_url.as_deref(),
+            )
+            .await?
         };
 
-        let mut current_encryption: Option<EncryptionInfo> = None;
-        let mut current_init_path: Option<String> = None;
-        let mut init_url_to_local: HashMap<String, String> = HashMap::new();
         let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut media_sequence: u64 = 0;
-        let mut ts_index: usize = 0;
-        let mut init_index: usize = 0;
-        let mut expect_segment_url = false;
+        let has_audio = audio_opt.is_some();
+        let video_prefix = if has_audio { "v_" } else { "" };
 
-        for line in response_text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+        let video_items = parse_media_playlist(
+            &client,
+            &video_text,
+            &video_base_url,
+            &headers,
+            custom_key.as_deref(),
+            temp_dir,
+            video_prefix,
+            MergeTrack::Video,
+            &mut key_cache,
+        )
+        .await?;
+        all_download_items.extend(video_items);
 
-            if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-                if let Ok(seq) = seq_str.trim().parse::<u64>() {
-                    media_sequence = seq;
-                }
-                continue;
-            }
-
-            if line.starts_with("#EXT-X-KEY:") {
-                let (method, key_uri, iv_str) = parse_ext_x_key(line)?;
-                if method.to_uppercase() == "AES-128" {
-                    let key_url = resolve_url(&parse_base_url, &key_uri);
-
-                    let key = if let Some(cached) = key_cache.get(&key_url) {
-                        cached.clone()
-                    } else {
-                        let fetched = fetch_encryption_key(
-                            &client,
-                            &key_url,
-                            &headers,
-                            custom_key.as_deref(),
-                        )
-                        .await?;
-                        key_cache.insert(key_url.clone(), fetched.clone());
-                        fetched
-                    };
-
-                    let iv = iv_str.as_ref().and_then(|iv_raw| {
-                        let hex = iv_raw
-                            .strip_prefix("0x")
-                            .or_else(|| iv_raw.strip_prefix("0X"))
-                            .unwrap_or(iv_raw);
-                        hex_to_bytes(hex).ok()
-                    });
-
-                    current_encryption = Some(EncryptionInfo { key, iv });
-                } else if method.to_uppercase() == "NONE" {
-                    current_encryption = None;
-                } else {
-                    return Err(anyhow!("暂不支持的加密算法: {}", method));
-                }
-                continue;
-            }
-
-            // 解析 #EXT-X-MAP 初始化分段
-            if line.starts_with("#EXT-X-MAP:") {
-                let map_uri = parse_ext_x_map_uri(line)?;
-                let map_url = resolve_url(&parse_base_url, &map_uri);
-
-                let init_local = if let Some(existing) = init_url_to_local.get(&map_url) {
-                    existing.clone()
-                } else {
-                    let filename = format!("{}/init_{}.m4s", temp_dir, init_index);
-                    init_index += 1;
-                    init_url_to_local.insert(map_url.clone(), filename.clone());
-                    all_download_items.push(DownloadItem {
-                        seq_num: media_sequence,
-                        is_init: true,
-                        init_path: None,
-                        url: map_url,
-                        local_path: filename.clone(),
-                        encryption: current_encryption.clone(),
-                    });
-                    filename
-                };
-
-                current_init_path = Some(init_local);
-                continue;
-            }
-
-            if line.starts_with("#EXTINF:") {
-                expect_segment_url = true;
-                continue;
-            }
-
-            if !line.starts_with('#') {
-                if expect_segment_url || line.contains(".ts") || line.contains(".m4s") {
-                    let ts_url = resolve_url(&parse_base_url, line);
-                    let filename = format!("{}/part_{}.ts", temp_dir, ts_index);
-                    let seq_num = media_sequence + (ts_index as u64);
-                    all_download_items.push(DownloadItem {
-                        seq_num,
-                        is_init: false,
-                        init_path: current_init_path.clone(),
-                        url: ts_url,
-                        local_path: filename,
-                        encryption: current_encryption.clone(),
-                    });
-                    ts_index += 1;
-                    expect_segment_url = false;
-                }
-            }
+        if let Some((audio_text, audio_base_url)) = audio_opt {
+            let audio_items = parse_media_playlist(
+                &client,
+                &audio_text,
+                &audio_base_url,
+                &headers,
+                custom_key.as_deref(),
+                temp_dir,
+                "a_",
+                MergeTrack::Audio,
+                &mut key_cache,
+            )
+            .await?;
+            all_download_items.extend(audio_items);
         }
 
         let segments_metadata: Vec<SegmentMetadata> = all_download_items
@@ -900,6 +1572,9 @@ pub async fn download_m3u8(
                 url: item.url.clone(),
                 local_path: item.local_path.clone(),
                 encryption: item.encryption.clone(),
+                track: item.track,
+                byte_range: item.byte_range,
+                discontinuity_group: item.discontinuity_group,
             })
             .collect();
 
@@ -914,6 +1589,8 @@ pub async fn download_m3u8(
         .map(|item| MergeItem {
             init_path: item.init_path.clone(),
             segment_path: item.local_path.clone(),
+            track: item.track,
+            discontinuity_group: item.discontinuity_group,
         })
         .collect();
 
@@ -941,6 +1618,7 @@ pub async fn download_m3u8(
     // ==========================================
     let mut round = 0usize;
     let mut is_first_pass = true;
+    let mut failure_error: Option<anyhow::Error> = None;
 
     loop {
         let mut pending_downloads = Vec::new();
@@ -1038,6 +1716,7 @@ pub async fn download_m3u8(
                     let result = download_file(
                         item.seq_num,
                         item.is_init,
+                        item.byte_range,
                         &client,
                         &item.url,
                         &item.local_path,
@@ -1155,17 +1834,16 @@ pub async fn download_m3u8(
         }
 
         if !auto_retry {
+            let missing = total_chunks.saturating_sub(completed_count);
             log::error!(
                 "任务 [{}] 未能集齐所有分片且未开启自动重试。预期: {}, 实际: {}. 下载失败",
                 id,
                 total_chunks,
                 completed_count
             );
-            cancelled.store(true, Ordering::SeqCst);
-            return Err(anyhow!(
-                "有 {} 个分片下载失败，未开启自动重试",
-                total_chunks.saturating_sub(completed_count)
-            ));
+            metrics.failed.store(true, Ordering::SeqCst);
+            failure_error = Some(anyhow!("有 {} 个分片下载失败，未开启自动重试", missing));
+            break;
         }
 
         round += 1;
@@ -1182,6 +1860,10 @@ pub async fn download_m3u8(
 
     speed_handle.await?;
 
+    if let Some(err) = failure_error {
+        return Err(err);
+    }
+
     if cancelled.load(Ordering::Relaxed) {
         log::warn!("任务 [{}] 检测已被取消，结束下载", id);
         return Ok(());
@@ -1190,13 +1872,177 @@ pub async fn download_m3u8(
     // --- 步骤 6: 合并为 MP4 ---
     merge_files(
         id.clone(),
-        &name,
+        name,
         merge_items,
-        &temp_dir,
-        &output_dir,
+        temp_dir,
+        output_dir,
         app_handle.clone(),
     )
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cipher::{block_padding::Pkcs7 as EncPkcs7, BlockEncryptMut};
+
+    #[test]
+    fn test_parse_attribute_list_case_and_quoted_comma() {
+        let attrs = parse_attribute_list(
+            r#"method=AES-128,uri="https://example.com/key?a=1,2",iv=0x000102030405060708090a0b0c0d0e0f,KeyFormat="identity""#,
+        );
+        assert_eq!(attrs.get("METHOD").map(String::as_str), Some("AES-128"));
+        assert_eq!(
+            attrs.get("URI").map(String::as_str),
+            Some("https://example.com/key?a=1,2")
+        );
+        assert_eq!(
+            attrs.get("IV").map(String::as_str),
+            Some("0x000102030405060708090a0b0c0d0e0f")
+        );
+        assert_eq!(attrs.get("KEYFORMAT").map(String::as_str), Some("identity"));
+    }
+
+    #[test]
+    fn test_parse_byterange_explicit_and_implicit() {
+        let r1 = parse_byterange("720@0", None).unwrap();
+        assert_eq!(r1, (0, 719));
+        let r2 = parse_byterange("1000", Some(r1.1)).unwrap();
+        assert_eq!(r2, (720, 1719));
+        let r3 = parse_byterange("500@2000", Some(r2.1)).unwrap();
+        assert_eq!(r3, (2000, 2499));
+        assert!(parse_byterange("0@10", None).is_err());
+    }
+
+    #[test]
+    fn test_resolve_url_normalization() {
+        let base = "https://cdn.example.com/hls/v1/sub/index.m3u8?token=abc/def";
+        assert_eq!(
+            resolve_url(base, "../seg/001.ts"),
+            "https://cdn.example.com/hls/v1/seg/001.ts"
+        );
+        assert_eq!(
+            resolve_url(base, "./002.ts"),
+            "https://cdn.example.com/hls/v1/sub/002.ts"
+        );
+        assert_eq!(
+            resolve_url(base, "/root/003.ts"),
+            "https://cdn.example.com/root/003.ts"
+        );
+        assert_eq!(
+            resolve_url(base, "//other.cdn.com/004.ts"),
+            "https://other.cdn.com/004.ts"
+        );
+        assert_eq!(
+            resolve_url(base, "data:text/plain;base64,SGVsbG8="),
+            "data:text/plain;base64,SGVsbG8="
+        );
+    }
+
+    #[tokio::test]
+    async fn test_utf8_bom_validation() {
+        let with_bom = "\u{FEFF}#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\n0.ts\n#EXT-X-ENDLIST";
+        assert!(validate_m3u8_response(StatusCode::OK, with_bom, Some("text/plain")).await.is_ok());
+    }
+
+    #[test]
+    fn test_master_playlist_variants_and_audio_match() {
+        let m3u8 = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,URI="audio_en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="中文",LANGUAGE="zh",DEFAULT=YES,AUTOSELECT=YES,URI="audio_zh.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="aac"
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aac"
+1080p/index.m3u8
+"#;
+        let (variants, audio_tracks) =
+            parse_master_playlist(m3u8, "https://example.com/videos/master.m3u8");
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(variants[0].url, "https://example.com/videos/1080p/index.m3u8");
+        assert_eq!(audio_tracks.len(), 2);
+        let matched = match_audio_track(&variants[0], &audio_tracks).unwrap();
+        assert_eq!(matched.name, "中文");
+        assert_eq!(matched.url, "https://example.com/videos/audio_zh.m3u8");
+    }
+
+    #[test]
+    fn test_raw_key_and_aes128_roundtrip() {
+        let hex_key = "00112233445566778899aabbccddeeff";
+        let key = parse_raw_key(hex_key).unwrap();
+        assert_eq!(key.len(), 16);
+
+        let plaintext = b"G\x40\x00\x10TS_MOCK_PAYLOAD_1234567890";
+        let mut iv = vec![0u8; 16];
+        iv[8..16].copy_from_slice(&5u64.to_be_bytes());
+
+        let mut enc_buf = vec![0u8; plaintext.len() + 16];
+        enc_buf[..plaintext.len()].copy_from_slice(plaintext);
+        let encrypted = cbc::Encryptor::<Aes128>::new(
+            GenericArray::from_slice(&key),
+            GenericArray::from_slice(&iv),
+        )
+        .encrypt_padded_mut::<EncPkcs7>(&mut enc_buf, plaintext.len())
+        .unwrap()
+        .to_vec();
+
+        let decrypted = decrypt_aes128(
+            "https://example.com/5.ts",
+            encrypted,
+            5,
+            EncryptionInfo { key, iv: None },
+        )
+        .unwrap();
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[tokio::test]
+    async fn test_parse_media_playlist_byterange_map_and_discontinuity() {
+        let playlist = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1000@720
+media.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1500
+media.mp4
+#EXT-X-DISCONTINUITY
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:800
+media.mp4
+#EXT-X-ENDLIST
+"#;
+        let client = Client::new();
+        let headers = reqwest::header::HeaderMap::new();
+        let mut key_cache = HashMap::new();
+        let items = parse_media_playlist(
+            &client,
+            playlist,
+            "https://example.com/vod/index.m3u8",
+            &headers,
+            None,
+            "/tmp/test_m3u8",
+            "",
+            MergeTrack::Video,
+            &mut key_cache,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(items.len(), 4);
+        assert!(items[0].is_init);
+        assert_eq!(items[0].byte_range, Some((0, 719)));
+        assert_eq!(items[1].seq_num, 10);
+        assert_eq!(items[1].byte_range, Some((720, 1719)));
+        assert_eq!(items[1].discontinuity_group, 0);
+        assert_eq!(items[2].seq_num, 11);
+        assert_eq!(items[2].byte_range, Some((1720, 3219)));
+        assert_eq!(items[3].seq_num, 12);
+        assert_eq!(items[3].byte_range, Some((3220, 4019)));
+        assert_eq!(items[3].discontinuity_group, 1);
+    }
 }

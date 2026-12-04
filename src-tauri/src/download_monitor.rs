@@ -20,6 +20,7 @@ pub struct DownloadMetrics {
     pub total_bytes: Arc<AtomicUsize>,
     pub downloaded_bytes: Arc<AtomicUsize>,
     pub completed_chunks: Arc<AtomicUsize>,
+    pub failed: Arc<AtomicBool>,
     speed_samples: Arc<Mutex<VecDeque<(Instant, usize)>>>, // 原始采样数据 (Instant, bytes)
 }
 
@@ -30,6 +31,7 @@ impl DownloadMetrics {
             total_bytes: Arc::new(AtomicUsize::new(0)),
             downloaded_bytes: Arc::new(AtomicUsize::new(0)),
             completed_chunks: Arc::new(AtomicUsize::new(0)),
+            failed: Arc::new(AtomicBool::new(false)),
             speed_samples: Arc::new(Mutex::new(VecDeque::with_capacity(10))),
         }
     }
@@ -116,17 +118,18 @@ pub async fn run_monitor_task(
 
             // --- 获取并构建状态数据 ---
             let is_cancelled = cancelled.load(Ordering::Relaxed);
+            let is_failed = metrics.failed.load(Ordering::Relaxed);
             let chunks_completed = metrics.completed_chunks.load(Ordering::Relaxed);
             let chunks_total = metrics.total_chunks;
             let is_downloaded = chunks_total > 0 && chunks_completed == chunks_total;
-            let final_state = is_cancelled || is_downloaded;
+            let final_state = is_cancelled || is_failed || is_downloaded;
 
             let now = Instant::now();
             let time_since_last_emit = now.duration_since(last_emit_time).as_millis();
 
             // 只有满足以下任一条件时才发送事件：
             // 1. 距离上次发送已超过 1000ms (限制更新频率)
-            // 2. 任务已完成或被取消 (必须立即反馈给 UI)
+            // 2. 任务已完成、失败或被取消 (必须立即反馈给 UI)
             if time_since_last_emit >= 1000 || final_state {
                 let progress = metrics.get_progress().await;
 
@@ -137,10 +140,14 @@ pub async fn run_monitor_task(
                 };
 
                 // 构建状态元数据
-                let status_info = match (is_cancelled, is_downloaded) {
-                    (true, _) => (0, "已取消"),       // cancelled
-                    (false, false) => (2, "下载中"),  // downloading
-                    (false, true) => (3, "下载完成"), // downloaded
+                let status_info = if is_failed {
+                    (401, "下载失败")
+                } else {
+                    match (is_cancelled, is_downloaded) {
+                        (true, _) => (0, "已取消"),       // cancelled
+                        (false, false) => (2, "下载中"),  // downloading
+                        (false, true) => (3, "下载完成"), // downloaded
+                    }
                 };
 
                 // 生成当前事件数据

@@ -1,8 +1,9 @@
 use crate::commands::{
     cancel_download, check_update, delete_download, delete_file, force_merge, get_cpu_info,
-    save_settings, save_store_file, send_notification_cmd, start_download,
+    probe_m3u8, save_settings, save_store_file, send_notification_cmd, start_download,
 };
 use crate::download_manager::DownloadManager;
+use std::time::Duration;
 use tauri::{
     async_runtime,
     tray::{MouseButton, TrayIconEvent},
@@ -56,8 +57,29 @@ pub fn run() {
                 eprintln!("初始化Tauri日志失败：{}", e);
             }
 
-            // 初始化托盘
-            enable_tray(app)?;
+            // 初始化托盘（Windows 下偶发 Shell_NotifyIconW 失败时自动延迟重试，不阻塞/崩溃主程序）
+            if let Err(e) = create_tray(app.handle()) {
+                log::warn!("初始化系统托盘失败，将在后台延迟重试: {}", e);
+                let retry_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    for delay_ms in [500u64, 1500, 3000] {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if retry_handle.tray_by_id("tray").is_some() {
+                            break;
+                        }
+                        let h = retry_handle.clone();
+                        let _ = retry_handle.run_on_main_thread(move || {
+                            if h.tray_by_id("tray").is_none() {
+                                if let Err(err) = create_tray(&h) {
+                                    log::warn!("延迟重试创建系统托盘失败: {}", err);
+                                } else {
+                                    log::info!("延迟重试创建系统托盘成功");
+                                }
+                            }
+                        });
+                    }
+                });
+            }
 
             // ==========================================
             // m3u8dl:// 深链：冷启动读取 + 运行中监听
@@ -83,9 +105,13 @@ pub fn run() {
                         if should_minimize {
                             #[cfg(not(target_os = "linux"))]
                             {
-                                // Windows / macOS: 阻止销毁，隐藏窗口
+                                // Windows / macOS: 阻止销毁；若托盘可用则隐藏到托盘，否则最小化到任务栏避免窗口丢失
                                 _api.prevent_close();
-                                let _ = w.hide();
+                                if app_handle.tray_by_id("tray").is_some() {
+                                    let _ = w.hide();
+                                } else {
+                                    let _ = w.minimize();
+                                }
                             }
                             #[cfg(target_os = "linux")]
                             {
@@ -105,6 +131,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             start_download,
+            probe_m3u8,
             cancel_download,
             delete_download,
             force_merge,
@@ -264,7 +291,11 @@ pub fn create_main_window(app: &AppHandle, url: &str) -> Option<tauri::WebviewWi
                         #[cfg(not(target_os = "linux"))]
                         {
                             _api.prevent_close();
-                            let _ = w_clone.hide();
+                            if app_handle.tray_by_id("tray").is_some() {
+                                let _ = w_clone.hide();
+                            } else {
+                                let _ = w_clone.minimize();
+                            }
                         }
                         #[cfg(target_os = "linux")]
                         {
@@ -289,11 +320,15 @@ pub fn create_main_window(app: &AppHandle, url: &str) -> Option<tauri::WebviewWi
 }
 
 /// 设置并启用系统托盘
-fn enable_tray(app: &mut tauri::App) -> tauri::Result<()> {
+fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     use tauri::{
         menu::{MenuBuilder, MenuItem},
         tray::TrayIconBuilder,
     };
+
+    if app.tray_by_id("tray").is_some() {
+        return Ok(());
+    }
 
     // 菜单项
     let show_item = MenuItem::with_id(app, "show", "显示", true, None::<&str>)?;
@@ -309,11 +344,16 @@ fn enable_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .item(&quit_item)
         .build()?;
 
-    let _tray = TrayIconBuilder::with_id("tray")
+    let mut builder = TrayIconBuilder::with_id("tray")
         .show_menu_on_left_click(false)
-        .icon(app.default_window_icon().unwrap().clone())
         .tooltip("m3u8视频下载器")
-        .menu(&menu)
+        .menu(&menu);
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    let _tray = builder
         .on_tray_icon_event(|tray, event| match event {
             // 左键单击托盘图标
             TrayIconEvent::Click {

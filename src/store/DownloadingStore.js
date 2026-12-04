@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 
 export const useDownloadingStore = defineStore("Downloading", {
   /**
-   status 0-已取消 1-等待中 2-下载中 3-下载完成 4-合并中 5-合并完成 10-初始化或新添加 400-合并失败
+   status 0-已取消 1-等待中 2-下载中 3-下载完成 4-合并中 5-合并完成 10-初始化或新添加 400-合并失败 401-下载失败
    **/
 
   state: () => ({
@@ -55,6 +55,14 @@ export const useDownloadingStore = defineStore("Downloading", {
         const downloadedStore = useDownloadedStore();
         const unlisten = await listen("merge_video", (event) => {
           const data = event.payload;
+          if (data.id === id && !data.isMerged) {
+            this.updateItem(id, {
+              status: 400,
+              errorMessage: data.message || "合并失败",
+            });
+            unlisten();
+            return;
+          }
           if (data.id === id && data.isMerged) {
             // 发送通知 & 迁移数据到已下载列表
             if (settingStore.enableNotification) {
@@ -87,17 +95,16 @@ export const useDownloadingStore = defineStore("Downloading", {
         });
       } catch (e) {
         console.error(`强制合并 ${id} 失败:`, e);
-        this.updateItem(id, { status: 10, message: String(e) });
+        this.updateItem(id, { status: 400, errorMessage: String(e) });
         throw e;
       }
     },
     // 在应用启动时调用，用于清理从持久化存储中加载的状态。
     init() {
       for (const item of this.items) {
-        // 将所有"下载中"或"等待中"以及"合并中"的任务重置为"初始化或新添加"
-        // status 10 (初始化或新添加) 是重启后的标准"待命"状态
-        if (item.status !== 10) {
-          item.status = 10; // 10-初始化或新添加
+        // 将应用关闭前处于活跃态的任务重置：有已下载进度的置为暂停(0)，无进度的置为初始态(10)
+        if (item.status === 1 || item.status === 2 || item.status === 3 || item.status === 4) {
+          item.status = item.progress > 0 ? 0 : 10;
         }
       }
     },
@@ -303,7 +310,7 @@ export const useDownloadingStore = defineStore("Downloading", {
       // 清理已有监听器
       this.cleanupTaskListeners(taskId);
 
-      this.updateItem(taskId, { status: 2 });
+      this.updateItem(taskId, { status: 2, errorMessage: "" });
 
       // 创建事件监听器
       const [listenCreateDir, listenProgress, listenStartMerge, listenMerge] =
@@ -357,7 +364,10 @@ export const useDownloadingStore = defineStore("Downloading", {
                   console.error("发送通知失败:", e);
                 });
               }
-              this.updateItem(data.id, { status: 400 });
+              this.updateItem(data.id, {
+                status: 400,
+                errorMessage: data.message || "合并失败",
+              });
               this.cleanupTaskListeners(taskId);
               this.tryStartNextDownloads();
               return;
@@ -402,7 +412,7 @@ export const useDownloadingStore = defineStore("Downloading", {
 
       const item = this.getItemById(taskId);
       if (item) {
-        this.updateItem(item.id, { isDownloaded: true, status: 2 });
+        this.updateItem(item.id, { isDownloaded: true, status: 2, errorMessage: "" });
         await invoke("start_download", {
           id: item.id,
           url: item.url,
@@ -411,24 +421,40 @@ export const useDownloadingStore = defineStore("Downloading", {
           threadCount: settingStore.threadCount,
           autoRetry: settingStore.autoRetryDownload,
           headers: item.headers || {},
+          customKey: item.customKey || null,
+          baseUrl: item.baseUrl || null,
+          proxy: settingStore.proxyUrl || null,
+          selectedVideoUrl: item.selectedVideoUrl || null,
+          selectedAudioUrl: item.selectedAudioUrl || null,
         }).catch(async (err) => {
-          await this.cancelDownload(item.id);
-          // 发送系统通知
+          this.cleanupTaskListeners(taskId);
+          const current = this.getItemById(taskId);
+          if (!current) return;
+
+          // 如果当前已被标记为 400（合并失败），保留合并失败状态，否则标为 401（下载失败）
+          const nextStatus = current.status === 400 ? 400 : 401;
+          this.updateItem(taskId, {
+            status: nextStatus,
+            errorMessage: String(err),
+          });
+          await this.tryStartNextDownloads();
+
+          const title = current.title || "视频";
           if (settingStore.enableNotification) {
             invoke("send_notification_cmd", {
-              title: "下载失败",
-              body: `${item.title} 下载失败`,
+              title: nextStatus === 400 ? "合并失败" : "下载失败",
+              body: `${title} ${nextStatus === 400 ? "合并失败" : "下载失败"}`,
             }).catch((e) => {
               console.error("发送通知失败:", e);
             });
           }
-          this.$notify.error({
-            content: this.getItemById(item.id).title + "下载失败",
-            meta: err,
+          this.$notify?.error({
+            content: `${title}${nextStatus === 400 ? "合并失败" : "下载失败"}`,
+            meta: String(err),
             keepAliveOnHover: true,
             duration: 5000,
           });
-          console.error(this.getItemById(item.id).title + "下载失败");
+          console.error(`${title} 失败:`, err);
         });
       }
     },

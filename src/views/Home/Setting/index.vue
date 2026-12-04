@@ -85,14 +85,33 @@ const downloadCancelled = ref(false);
 // 用于取消检查更新
 let checkAbortController = null;
 
+// 轻量级 HTML 净化：移除危险标签与内联事件/脚本协议
+const sanitizeHtml = (html) => {
+    const doc = new DOMParser().parseFromString(html || "", "text/html");
+    const blockedTags = ["script", "iframe", "object", "embed", "style", "link", "meta"];
+    blockedTags.forEach((tag) => {
+        doc.querySelectorAll(tag).forEach((el) => el.remove());
+    });
+    doc.querySelectorAll("*").forEach((el) => {
+        for (const attr of Array.from(el.attributes)) {
+            const name = attr.name.toLowerCase();
+            const val = attr.value.trim().toLowerCase();
+            if (name.startsWith("on") || ((name === "href" || name === "src") && (val.startsWith("javascript:") || val.startsWith("vbscript:")))) {
+                el.removeAttribute(attr.name);
+            }
+        }
+    });
+    return doc.body.innerHTML;
+};
+
 // Markdown 渲染
 const renderedConfirmBody = computed(() => {
     const body = newVersionInfo.value?.body || currentUpdate.value?.body;
-    return body ? marked.parse(body) : "";
+    return body ? sanitizeHtml(marked.parse(body)) : "";
 });
 const renderedLatestBody = computed(() => {
     const body = currentVersionInfo.value?.body;
-    return body ? marked.parse(body) : "";
+    return body ? sanitizeHtml(marked.parse(body)) : "";
 });
 
 // 点击按钮触发检查更新，Ctrl+点击可触发模拟更新（开发环境测试）
@@ -393,6 +412,33 @@ const restartApp = async () => {
                                 <span
                                     >关闭时，打开 m3u8dl://
                                     链接会弹出新建下载界面供确认</span
+                                >
+                            </n-tooltip>
+                        </div>
+                    </div>
+                    <div class="set-item">
+                        <div class="set-label">
+                            <div>网络代理</div>
+                        </div>
+                        <div class="set-value">
+                            <n-input
+                                size="small"
+                                style="max-width: 350px"
+                                clearable
+                                v-model:value="settingStore.proxyUrl"
+                                placeholder="留空直连，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                            />
+                            <n-tooltip trigger="hover">
+                                <template #trigger>
+                                    <n-icon
+                                        size="1.2rem"
+                                        style="cursor: pointer; margin-left: 5px"
+                                    >
+                                        <HelpCircleOutline />
+                                    </n-icon>
+                                </template>
+                                <span
+                                    >用于流解析与分片下载，支持 HTTP / HTTPS / SOCKS5 代理，留空则直连</span
                                 >
                             </n-tooltip>
                         </div>

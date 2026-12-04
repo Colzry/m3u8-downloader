@@ -29,7 +29,11 @@ const props = defineProps({
     },
     speed: {
         type: String,
-        default: "0kB/s",
+        default: "0 KB/s",
+    },
+    errorMessage: {
+        type: String,
+        default: "",
     },
     selected: {
         type: Boolean,
@@ -169,24 +173,37 @@ const deleteDownloaded = async () => {
                         @click="startTask"
                         >开始下载</span
                     >
-                    <!-- 已取消：显示继续下载和强制合并 -->
+                    <!-- 已取消 / 下载失败：显示继续/重试下载和强制合并 -->
                     <span
                         class="opera-btn"
-                        v-if="!isMerged && status === 0"
+                        v-if="!isMerged && (status === 0 || status === 401)"
                         @click="continueTask"
-                        >继续下载</span
+                        >{{ status === 401 ? "重试下载" : "继续下载" }}</span
                     >
                     <n-popconfirm
                         positive-text="确认"
                         negative-text="取消"
                         @positive-click="forceMerge"
-                        v-if="!isMerged && status === 0 && progress > 0"
+                        v-if="!isMerged && (status === 0 || status === 401) && progress > 0"
                     >
                         <template #trigger>
                             <span class="opera-btn">强制合并</span>
                         </template>
                         仅合并已下载的分片，缺失部分将跳过，是否继续？
                     </n-popconfirm>
+                    <!-- 合并失败：显示重新合并与重新下载 -->
+                    <span
+                        class="opera-btn"
+                        v-if="!isMerged && status === 400"
+                        @click="forceMerge"
+                        >重新合并</span
+                    >
+                    <span
+                        class="opera-btn"
+                        v-if="!isMerged && status === 400"
+                        @click="continueTask"
+                        >重新下载</span
+                    >
                     <!-- 等待中：显示取消等待 -->
                     <span
                         class="opera-btn"
@@ -231,8 +248,7 @@ const deleteDownloaded = async () => {
                     processing
                 />
                 <div class="progress-value">{{ progress }}%</div>
-                <div class="speed tail" v-if="status === 0">已取消</div>
-                <div class="speed tail" v-else-if="status === 2">
+                <div class="speed tail">
                     {{ speed }}
                 </div>
             </div>
@@ -246,6 +262,17 @@ const deleteDownloaded = async () => {
                     <span class="slash-container">.</span>
                     <span class="slash-rotating">/</span>
                 </div>
+                <n-tooltip
+                    v-if="status === 400 || status === 401"
+                    trigger="hover"
+                >
+                    <template #trigger>
+                        <div class="error-status tail">
+                            {{ status === 400 ? "合并失败" : "下载失败" }}
+                        </div>
+                    </template>
+                    <span>{{ errorMessage || (status === 400 ? "FFmpeg 合并失败，可尝试重新合并" : "下载过程中部分分片失败，可重试下载") }}</span>
+                </n-tooltip>
             </div>
         </div>
     </div>
@@ -355,6 +382,12 @@ const deleteDownloaded = async () => {
             .tail {
                 min-width: 70px;
                 white-space: nowrap;
+            }
+            .error-status {
+                color: #d03050;
+                font-size: 0.8rem;
+                cursor: help;
+                text-align: right;
             }
         }
     }

@@ -1,6 +1,6 @@
-use crate::download::{download_m3u8, DownloadOptions};
+use crate::download::{download_m3u8, probe_m3u8 as probe_m3u8_impl, DownloadOptions, M3u8ProbeResult, SegmentMetadata};
 use crate::download_manager::{DownloadManager, DownloadTask};
-use crate::merge::{merge_files, MergeItem};
+use crate::merge::{merge_files, MergeItem, MergeTrack};
 use anyhow::Result;
 use serde_json::Value;
 use std::fs;
@@ -11,6 +11,18 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_store::StoreExt;
 use tauri_plugin_updater::UpdaterExt;
 use tokio::io::AsyncBufReadExt;
+
+#[tauri::command]
+pub async fn probe_m3u8(
+    url: String,
+    headers: Option<std::collections::HashMap<String, String>>,
+    base_url: Option<String>,
+    proxy: Option<String>,
+) -> Result<M3u8ProbeResult, String> {
+    probe_m3u8_impl(&url, headers.unwrap_or_default(), base_url, proxy)
+        .await
+        .map_err(|e| e.to_string())
+}
 
 #[tauri::command]
 pub async fn start_download(
@@ -25,6 +37,9 @@ pub async fn start_download(
     custom_key: Option<String>,                 // 可选：自定义外部密钥（Base64 / Hex / Data URI）
     base_url: Option<String>,                   // 可选：离线/Data URI M3U8 的基准 URL
     auto_retry: Option<bool>, // 可选：一轮下载后仍有分片缺失时，是否自动重试整轮下载（默认 false）
+    proxy: Option<String>,    // 可选：HTTP/SOCKS5 代理地址
+    selected_video_url: Option<String>, // 可选：Master Playlist 中用户选定的视频子流 URL
+    selected_audio_url: Option<String>, // 可选：Master Playlist 中用户选定的独立音轨 URL
 ) -> Result<(), String> {
     if manager.task_exists(&id).await {
         log::warn!("任务 [{}] 已在运行中，忽略本次请求", id);
@@ -71,6 +86,9 @@ pub async fn start_download(
     options.custom_key = custom_key;
     options.base_url = base_url;
     options.auto_retry = auto_retry.unwrap_or(false);
+    options.proxy = proxy;
+    options.selected_video_url = selected_video_url;
+    options.selected_audio_url = selected_audio_url;
 
     // 开始下载 TS 文件到临时目录
     let download_result = download_m3u8(
@@ -375,50 +393,100 @@ pub async fn force_merge(
         return Err("没有已下载的分片，无法合并".into());
     }
 
-    // 去重并过滤出分片文件（排除 init_*.m4s）
-    completed_names.sort();
-    completed_names.dedup();
-    let mut part_names: Vec<String> = completed_names
-        .into_iter()
-        .filter(|n| !n.starts_with("init_"))
-        .collect();
+    // 去重已完成的相对文件名集合
+    let completed_set: std::collections::HashSet<String> =
+        completed_names.into_iter().collect();
 
-    if part_names.is_empty() {
-        return Err("没有已下载的分片，无法合并".into());
-    }
+    let segments_metadata_path = format!("{}/segments.json", temp_dir);
+    let merge_items: Vec<MergeItem> = if tokio::fs::try_exists(&segments_metadata_path)
+        .await
+        .unwrap_or(false)
+    {
+        // 优先从 segments.json 恢复精确的分片顺序、init_path、轨道及 discontinuity_group
+        let content = tokio::fs::read_to_string(&segments_metadata_path)
+            .await
+            .map_err(|e| format!("读取分片元数据失败: {}", e))?;
+        let metas: Vec<SegmentMetadata> = serde_json::from_str(&content)
+            .map_err(|e| format!("解析分片元数据失败: {}", e))?;
 
-    // 按 part_N 中的数字 N 排序
-    part_names.sort_by_cached_key(|name| {
-        name.strip_prefix("part_")
-            .and_then(|s| s.strip_suffix(".ts"))
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0)
-    });
-
-    // 若存在 init_0.m4s，则作为默认初始化头关联到分片
-    let default_init_path = {
-        let candidate = format!("{}/init_0.m4s", temp_dir);
-        if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            Some(candidate)
-        } else {
-            None
+        let mut items = Vec::new();
+        for meta in metas {
+            if meta.is_init {
+                continue;
+            }
+            let fname = std::path::Path::new(&meta.local_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let init_ready = match &meta.init_path {
+                Some(ip) => {
+                    let init_fname = std::path::Path::new(ip)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    completed_set.contains(init_fname)
+                        && tokio::fs::try_exists(ip).await.unwrap_or(false)
+                }
+                None => true,
+            };
+            if completed_set.contains(fname)
+                && init_ready
+                && tokio::fs::try_exists(&meta.local_path).await.unwrap_or(false)
+            {
+                items.push(MergeItem {
+                    init_path: meta.init_path,
+                    segment_path: meta.local_path,
+                    track: meta.track,
+                    discontinuity_group: meta.discontinuity_group,
+                });
+            }
         }
+        items
+    } else {
+        // 向后兼容无 segments.json 的旧目录
+        let mut part_names: Vec<String> = completed_set
+            .into_iter()
+            .filter(|n| !n.contains("init_"))
+            .collect();
+
+        part_names.sort_by_cached_key(|name| {
+            name.trim_start_matches("v_")
+                .trim_start_matches("a_")
+                .strip_prefix("part_")
+                .and_then(|s| s.strip_suffix(".ts"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+
+        let default_init_path = {
+            let candidate = format!("{}/init_0.m4s", temp_dir);
+            if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                Some(candidate)
+            } else {
+                None
+            }
+        };
+
+        part_names
+            .into_iter()
+            .map(|n| MergeItem {
+                init_path: default_init_path.clone(),
+                segment_path: format!("{}/{}", temp_dir, n),
+                track: if n.starts_with("a_") {
+                    MergeTrack::Audio
+                } else {
+                    MergeTrack::Video
+                },
+                discontinuity_group: 0,
+            })
+            .collect()
     };
 
-    let ts_files: Vec<String> = part_names
-        .into_iter()
-        .map(|n| format!("{}/{}", temp_dir, n))
-        .collect();
+    if merge_items.is_empty() {
+        return Err("没有可合并的已下载分片".into());
+    }
 
-    let merge_items: Vec<MergeItem> = ts_files
-        .iter()
-        .map(|segment_path| MergeItem {
-            init_path: default_init_path.clone(),
-            segment_path: segment_path.clone(),
-        })
-        .collect();
-
-    log::info!("强制合并 [{}]: 共 {} 个分片可用", id, ts_files.len());
+    log::info!("强制合并 [{}]: 共 {} 个分片可用", id, merge_items.len());
 
     merge_files(
         id.clone(),

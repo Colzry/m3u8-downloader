@@ -18,12 +18,13 @@ const downloadingStore = useDownloadingStore();
 const settingStore = useSettingStore();
 const notification = useNotification();
 onBeforeMount(async () => {
+    const [physicalCores, logicalCores] = await invoke("get_cpu_info");
+    settingStore.physicalCores = physicalCores;
+    settingStore.logicalCores = logicalCores;
+
     const videoPath = await videoDir();
     if (settingStore.downloadPath === "") {
         settingStore.downloadPath = videoPath;
-        const [physicalCores, logicalCores] = await invoke("get_cpu_info");
-        settingStore.physicalCores = physicalCores;
-        settingStore.logicalCores = logicalCores;
     } else {
         const isExistsDownloadPath = await exists(settingStore.downloadPath);
         if (!isExistsDownloadPath) {
