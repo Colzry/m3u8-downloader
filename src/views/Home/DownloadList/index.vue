@@ -7,7 +7,7 @@ import { useMessage } from "naive-ui";
 import { openFolder } from "@/utils/fs.js";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, reactive, computed } from "vue";
-import { Trash2, Pause, Download } from "@lucide/vue";
+import { Trash2, Pause, Download, FolderOpen } from "@lucide/vue";
 
 const message = useMessage();
 const showModal = ref(false);
@@ -822,7 +822,8 @@ onUnmounted(() => {
                 <n-form
                     ref="formRef"
                     label-placement="left"
-                    label-width="auto"
+                    label-align="left"
+                    label-width="80"
                     :model="formData"
                     :rules="rules"
                 >
@@ -914,16 +915,27 @@ https://example.com/b.m3u8
         </n-tabs>
 
         <!-- 下载目录选择 -->
-        <div style="display: flex; align-items: center; margin-bottom: 10px">
-            <div id="select-dir" @click="selectFolder">下载目录</div>
-            <div style="flex: 1">
-                <n-input
-                    size="small"
-                    placeholder="请选择下载目录"
-                    v-model:value="formData.downloadPath"
-                    :disabled="true"
-                />
-            </div>
+        <div class="dir-row">
+            <span class="dir-label">下载目录</span>
+            <n-tooltip trigger="hover" :disabled="!formData.downloadPath">
+                <template #trigger>
+                    <button
+                        type="button"
+                        class="dir-picker-btn"
+                        @click="selectFolder"
+                    >
+                        <FolderOpen
+                            :size="15"
+                            :stroke-width="2"
+                            class="dir-picker-icon"
+                        />
+                        <span class="dir-picker-text">
+                            {{ formData.downloadPath || "点击选择下载目录" }}
+                        </span>
+                    </button>
+                </template>
+                {{ formData.downloadPath }}
+            </n-tooltip>
         </div>
         
         <!-- ================== 高级设置 ================== -->
@@ -1135,17 +1147,52 @@ Host: cdn.example.com"
     }
 }
 
-#select-dir {
-    display: inline-block;
-    margin-right: 3%;
-    padding: 2px 5px;
-    border: 1px solid #e2e2e2;
-    cursor: pointer;
-    border-radius: 5px;
-    transition: all 0.4s;
-    &:hover {
-        color: #18a058;
-        border-color: #18a058;
+.dir-row {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    margin-bottom: 12px;
+
+    .dir-label {
+        width: 80px;
+        padding-right: 12px;
+        box-sizing: border-box;
+        flex-shrink: 0;
+        font-size: 14px;
+        color: #333;
+    }
+
+    .dir-picker-btn {
+        flex: 1;
+        min-width: 0;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 10px;
+        border: 1px solid #e0e0e6;
+        border-radius: 4px;
+        background-color: #fff;
+        color: #333;
+        font-size: 13px;
+        cursor: pointer;
+        text-align: left;
+        transition: border-color 0.2s, color 0.2s, background-color 0.2s;
+
+        &:hover {
+            border-color: #18a058;
+            color: #18a058;
+            background-color: rgba(24, 160, 88, 0.04);
+        }
+
+        .dir-picker-icon {
+            flex-shrink: 0;
+        }
+
+        .dir-picker-text {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
     }
 }
 </style>

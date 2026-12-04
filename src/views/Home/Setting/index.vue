@@ -15,7 +15,7 @@ import {
 } from "@vicons/ionicons5";
 import { ref, shallowRef, computed } from "vue";
 import { marked } from "marked";
-import { X } from "@lucide/vue";
+import { X, FolderOpen } from "@lucide/vue";
 
 // 引入官方的 updater 和 process 插件 API
 import { check } from "@tauri-apps/plugin-updater";
@@ -373,18 +373,35 @@ const restartApp = async () => {
                 <div class="set-items-wrap">
                     <div class="set-item">
                         <div class="set-label">
-                            <div class="select-dir" @click="selectFolder">
-                                选择下载文件夹
-                            </div>
+                            <div>下载目录</div>
                         </div>
                         <div class="set-value">
-                            <n-input
-                                type="text"
-                                size="small"
-                                style="max-width: 350px"
-                                :value="settingStore.downloadPath"
-                                :disabled="true"
-                            />
+                            <n-tooltip
+                                trigger="hover"
+                                :disabled="!settingStore.downloadPath"
+                            >
+                                <template #trigger>
+                                    <button
+                                        type="button"
+                                        class="dir-picker-btn"
+                                        style="max-width: 350px"
+                                        @click="selectFolder"
+                                    >
+                                        <FolderOpen
+                                            :size="15"
+                                            :stroke-width="2"
+                                            class="dir-picker-icon"
+                                        />
+                                        <span class="dir-picker-text">
+                                            {{
+                                                settingStore.downloadPath ||
+                                                "点击选择下载文件夹"
+                                            }}
+                                        </span>
+                                    </button>
+                                </template>
+                                {{ settingStore.downloadPath }}
+                            </n-tooltip>
                         </div>
                     </div>
 
@@ -949,6 +966,35 @@ const restartApp = async () => {
                 display: flex;
                 align-items: center;
                 flex: 7 1 0;
+                min-width: 0;
+                .dir-picker-btn {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 8px;
+                    width: 100%;
+                    padding: 6px 10px;
+                    border: 1px solid #e0e0e6;
+                    border-radius: 4px;
+                    background-color: #fff;
+                    color: #333;
+                    font-size: 0.85rem;
+                    cursor: pointer;
+                    text-align: left;
+                    transition: border-color 0.2s, color 0.2s, background-color 0.2s;
+                    &:hover {
+                        border-color: #18a058;
+                        color: #18a058;
+                        background-color: rgba(24, 160, 88, 0.04);
+                    }
+                    .dir-picker-icon {
+                        flex-shrink: 0;
+                    }
+                    .dir-picker-text {
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        white-space: nowrap;
+                    }
+                }
             }
             .url {
                 cursor: pointer;
