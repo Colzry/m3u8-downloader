@@ -75,7 +75,7 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-      # 使用 hdiutil 直接打包 .dmg，避开 macOS Runner 下 bundle_dmg.sh Finder AppleScript 超时/报错问题
+      # 使用 hdiutil 分步创建显式容量的 UDRW 镜像再压缩为 UDZO，避开 -srcfolder 自动估算容量不足与 bundle_dmg.sh AppleScript 问题
       - name: Create macOS DMG
         if: matrix.platform == 'macos-latest'
         run: |
@@ -94,11 +94,37 @@ jobs:
           DMG_DIR="$BUNDLE_DIR/dmg"
           mkdir -p "$DMG_DIR"
           DMG_PATH="$DMG_DIR/m3u8-downloader_${VERSION}_${ARCH_SUFFIX}.dmg"
-          STAGE_DIR=$(mktemp -d)
-          cp -R "$APP_PATH" "$STAGE_DIR/"
-          ln -s /Applications "$STAGE_DIR/Applications"
-          hdiutil create -volname "m3u8-downloader" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
-          rm -rf "$STAGE_DIR"
+
+          df -h
+          APP_KB=$(du -sk "$APP_PATH" | awk '{print $1}')
+          DMG_MB=$(( APP_KB / 1024 * 2 + 128 ))
+          echo "App size: ${APP_KB} KB, allocating temp DMG: ${DMG_MB} MB"
+
+          WORK_DIR=$(mktemp -d)
+          MOUNT_DIR="$WORK_DIR/mnt"
+          TEMP_DMG="$WORK_DIR/temp.dmg"
+          mkdir -p "$MOUNT_DIR"
+
+          hdiutil create -volname "m3u8-downloader" -size "${DMG_MB}m" -fs HFS+ -ov "$TEMP_DMG"
+          hdiutil attach "$TEMP_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readwrite -noverify -noautoopen
+          ditto "$APP_PATH" "$MOUNT_DIR/$(basename "$APP_PATH")"
+          ln -s /Applications "$MOUNT_DIR/Applications"
+          sync
+
+          DETACHED=0
+          for i in 1 2 3 4 5; do
+            if hdiutil detach "$MOUNT_DIR"; then
+              DETACHED=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$DETACHED" -ne 1 ]; then
+            hdiutil detach "$MOUNT_DIR" -force
+          fi
+
+          hdiutil convert "$TEMP_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH"
+          rm -rf "$WORK_DIR"
           ls -lh "$DMG_PATH"
 
       # 上传构建产物作为 artifacts
