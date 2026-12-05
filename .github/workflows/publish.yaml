@@ -16,11 +16,11 @@ jobs:
         include:
           - platform: "macos-latest"
             target: "aarch64-apple-darwin"
-            args: "--target aarch64-apple-darwin --config src-tauri/tauri.macos-aarch64.conf.json"
+            args: "--target aarch64-apple-darwin --config src-tauri/tauri.macos-aarch64.conf.json --bundles app"
 
           - platform: "macos-latest"
             target: "x86_64-apple-darwin"
-            args: "--target x86_64-apple-darwin --config src-tauri/tauri.macos-x86_64.conf.json"
+            args: "--target x86_64-apple-darwin --config src-tauri/tauri.macos-x86_64.conf.json --bundles app"
 
           - platform: "ubuntu-latest"
             target: "x86_64-unknown-linux-gnu"
@@ -66,6 +66,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DEPLOY_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          FFMPEG_TARGET: ${{ matrix.target }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: ${{ github.ref_name }}
@@ -73,6 +74,32 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      # 使用 hdiutil 直接打包 .dmg，避开 macOS Runner 下 bundle_dmg.sh Finder AppleScript 超时/报错问题
+      - name: Create macOS DMG
+        if: matrix.platform == 'macos-latest'
+        run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            ARCH_SUFFIX="aarch64"
+          else
+            ARCH_SUFFIX="x64"
+          fi
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: .app bundle not found in $BUNDLE_DIR/macos"
+            exit 1
+          fi
+          DMG_DIR="$BUNDLE_DIR/dmg"
+          mkdir -p "$DMG_DIR"
+          DMG_PATH="$DMG_DIR/m3u8-downloader_${VERSION}_${ARCH_SUFFIX}.dmg"
+          STAGE_DIR=$(mktemp -d)
+          cp -R "$APP_PATH" "$STAGE_DIR/"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          hdiutil create -volname "m3u8-downloader" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          rm -rf "$STAGE_DIR"
+          ls -lh "$DMG_PATH"
 
       # 上传构建产物作为 artifacts
       - name: Upload artifacts
@@ -157,10 +184,15 @@ jobs:
           echo "latest.json created:"
           cat latest.json
 
-      - name: Upload latest.json to release
+          mkdir -p release-assets
+          cp latest.json release-assets/
+          [ -f "$MAC_ARM_FILE" ] && cp "$MAC_ARM_FILE" release-assets/ || true
+          [ -f "$MAC_X64_FILE" ] && cp "$MAC_X64_FILE" release-assets/ || true
+
+      - name: Upload release assets and latest.json
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.DEPLOY_KEY }}
-          files: latest.json
+          files: release-assets/*
           tag_name: ${{ github.ref_name }}
           draft: true
