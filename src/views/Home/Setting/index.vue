@@ -759,9 +759,6 @@ const restartApp = async () => {
                 >
                     <n-spin size="40" />
                     <p class="update-tip">正在检查更新，请稍候...</p>
-                    <n-button size="small" @click="cancelCheckUpdate"
-                        >取消</n-button
-                    >
                 </div>
 
                 <!-- 发现新版本 -->
