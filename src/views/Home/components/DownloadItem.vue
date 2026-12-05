@@ -590,22 +590,27 @@ const deleteDownloaded = async () => {
 
 .item-ctr {
     display: flex;
-    padding: 15px 10px;
+    align-items: center;
+    padding: 12px 10px;
     background-color: #faf9f8;
     border-radius: 5px;
     width: 95%;
-    height: 3rem;
+    min-height: 76px;
+    box-sizing: border-box;
     margin: 5px 0;
     .check-wrap {
         margin-right: 8px;
+        display: flex;
+        align-items: center;
     }
     .info-wrap {
-        width: 100%;
-        overflow: hidden;
+        flex: 1;
+        min-width: 0;
         box-sizing: border-box;
         .item-top {
             display: flex;
-            padding-bottom: 10px;
+            align-items: center;
+            margin-bottom: 6px;
             justify-content: space-between;
             .title-wrap {
                 display: flex;
@@ -698,7 +703,7 @@ const deleteDownloaded = async () => {
             justify-content: space-between;
             .url-warp {
                 font-size: 0.8rem;
-                line-height: 1rem;
+                line-height: 1.4;
                 max-width: 85%;
                 font-family: Arial, Helvetica, sans-serif !important;
             }
