@@ -996,12 +996,13 @@ https://example.com/b.m3u8
                         v-for="(header, index) in headerEntries"
                         :key="index"
                         style="
-                            margin-bottom: 10px;
+                            margin-bottom: 8px;
                             display: flex;
                             align-items: center;
                         "
                     >
                         <n-input
+                            size="small"
                             v-model:value="header.key"
                             placeholder="Key"
                             style="width: 37%; margin-right: 3%"
@@ -1013,6 +1014,7 @@ https://example.com/b.m3u8
                             "
                         >
                             <n-select
+                                size="small"
                                 v-model:value="header.value"
                                 :options="userAgentOptions"
                                 style="width: 50%"
@@ -1022,6 +1024,7 @@ https://example.com/b.m3u8
                         </template>
                         <template v-else>
                             <n-input
+                                size="small"
                                 v-model:value="header.value"
                                 placeholder="Value"
                                 style="width: 50%"
